@@ -186,6 +186,29 @@ function renderTiles() {
     .join('');
 }
 
+// ---------- centre de tri ----------
+
+// The 3D scene is an ES module (triage-view.js): it reads this model and listens for the event.
+function publishTriage() {
+  const key = (d) => `${d.service} ${d.version}`;
+  window.triageModel = {
+    tickets: [...view.tickets]
+      .sort((a, b) => new Date(a.issue.opened_at) - new Date(b.issue.opened_at))
+      .map((t) => ({
+        id: t.issue.id,
+        kind: t.labels.includes('not-an-incident') ? 'other' : 'incident',
+        severity: t.issue.severity,
+        triaged: t.triaged,
+        labels: t.labels,
+        deploys: t.suspects.map(key),
+      })),
+    deploys: [...state.deploys]
+      .sort((a, b) => new Date(a.deployed_at) - new Date(b.deployed_at))
+      .map((d) => ({ key: key(d), service: d.service, version: d.version, deployedAt: d.deployed_at })),
+  };
+  document.dispatchEvent(new Event('triage-model'));
+}
+
 // ---------- timeline ----------
 
 function renderTimeline() {
@@ -442,6 +465,7 @@ function render() {
   const scan = state.runs.compliance.status;
   renderHeader();
   setSection('tiles', issuesSig + scan + state.contracts.length, renderTiles);
+  setSection('triage', issuesSig + JSON.stringify(state.deploys), publishTriage);
   setSection('timeline', issuesSig + JSON.stringify(state.deploys) + $('#timeline').clientWidth, renderTimeline);
   setSection('tickets', JSON.stringify(view.tickets.map((t) => t.issue)), renderTickets);
   setSection('matrix', JSON.stringify(view.comp) + scan + JSON.stringify(state.policy) + JSON.stringify(state.contracts) + selectedCell, renderMatrix);
