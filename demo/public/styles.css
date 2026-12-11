@@ -119,6 +119,21 @@ code { font: 12px ui-monospace, Consolas, monospace; background: var(--surface-2
 .tile .value small { font-size: 16px; font-weight: 500; color: var(--text-2); }
 .tile .hint { color: var(--text-2); font-size: 12px; min-height: 17px; }
 
+/* ---------- centre de tri (scène 3D, toujours sombre : ses matériaux sont émissifs) ---------- */
+.triage-stage { position: relative; aspect-ratio: 21 / 9; min-height: 240px; border-radius: 8px; overflow: hidden; background: #04060b; }
+.triage-stage canvas { display: block; }
+.triage-stage:fullscreen { aspect-ratio: auto; border-radius: 0; }
+.triage-legend { position: absolute; left: 12px; bottom: 10px; list-style: none; display: flex; gap: 12px; flex-wrap: wrap; margin: 0; padding: 0; color: #9aa7bd; font-size: 12px; pointer-events: none; }
+.triage-legend li { display: flex; align-items: center; gap: 5px; }
+.triage-legend .swatch { width: 10px; height: 10px; border-radius: 2px; }
+.swatch.untriaged { background: #6b6e73; }
+.swatch.p0 { background: #ff2a3c; }
+.swatch.p1 { background: #ff8a1c; }
+.swatch.p2 { background: #ffd21f; }
+.swatch.p3 { background: #2e8bff; }
+.swatch.other { background: #9d6bff; }
+.triage-error { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; color: #9aa7bd; font-size: 13px; text-align: center; }
+
 /* ---------- timeline ---------- */
 .legend { list-style: none; display: flex; gap: 14px; flex-wrap: wrap; margin: 0; padding: 0; color: var(--text-2); font-size: 12px; }
 .legend li { display: flex; align-items: center; gap: 5px; }

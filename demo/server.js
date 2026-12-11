@@ -28,10 +28,12 @@ const TASKS = {
   compliance: { skill: 'compliance-scan' },
 };
 
-const STATIC = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+// Everything under public/ with one of these extensions is served (page, 3D scene, vendored three.js).
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.glb': 'model/gltf-binary',
 };
 
 // ---------- state ----------
@@ -302,11 +304,6 @@ async function handle(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`);
 
   if (req.method === 'GET') {
-    if (STATIC[url.pathname]) {
-      const [file, type] = STATIC[url.pathname];
-      res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
-      return fs.createReadStream(path.join(PUBLIC, file)).pipe(res);
-    }
     if (url.pathname === '/api/state') return sendJson(res, 200, await readState());
     if (url.pathname === '/api/events') {
       res.writeHead(200, {
@@ -319,7 +316,13 @@ async function handle(req, res) {
       req.on('close', () => clients.delete(res));
       return;
     }
-    return sendJson(res, 404, { error: 'not found' });
+    // Static files. path.join resolves any "..", so a path that leaves public/ fails the prefix test.
+    const file = path.join(PUBLIC, url.pathname === '/' ? 'index.html' : url.pathname);
+    const type = MIME[path.extname(file)];
+    const body = type && file.startsWith(PUBLIC + path.sep) ? await fsp.readFile(file).catch(() => null) : null;
+    if (!body) return sendJson(res, 404, { error: 'not found' });
+    res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
+    return res.end(body);
   }
 
   if (req.method === 'POST') {

@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Always-On Ops Agent — démo</title>
   <link rel="stylesheet" href="/styles.css">
+  <script type="importmap">
+    { "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/examples/jsm/" } }
+  </script>
 </head>
 <body>
   <header class="top">
@@ -28,6 +31,26 @@
   <main class="layout">
     <div class="main">
       <section class="tiles" id="tiles" aria-label="Indicateurs"></section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Centre de tri</h2>
+            <p class="sub">Un cube par ticket : il s'allume sous le portique quand l'agent le trie, puis un fil le relie au déploiement suspecté.</p>
+          </div>
+          <button class="btn ghost" id="btn-triage-fullscreen">Plein écran</button>
+        </div>
+        <div id="triage-stage" class="triage-stage" role="img" aria-label="Animation 3D du tri des tickets. Les mêmes informations figurent dans la frise et la liste des tickets ci-dessous.">
+          <ul class="triage-legend" aria-hidden="true">
+            <li><span class="swatch untriaged"></span>Non trié</li>
+            <li><span class="swatch p0"></span>P0</li>
+            <li><span class="swatch p1"></span>P1</li>
+            <li><span class="swatch p2"></span>P2</li>
+            <li><span class="swatch p3"></span>P3</li>
+            <li><span class="swatch other"></span>Hors incident</li>
+          </ul>
+        </div>
+      </section>
 
       <section class="card">
         <div class="card-head">
@@ -84,5 +107,6 @@
 
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
   <script src="/app.js"></script>
+  <script type="module" src="/triage-view.js"></script>
 </body>
 </html>
