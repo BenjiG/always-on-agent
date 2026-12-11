@@ -57,8 +57,10 @@ function broadcast(event) {
   for (const res of clients) res.write(payload);
 }
 
-function pushActivity(task, kind, text) {
-  const entry = { seq: ++activitySeq, at: new Date().toISOString(), task, kind, text };
+// The page speaks French or English: events go out as a code and its arguments, and the page
+// builds the sentence (`act.<code>` in public/i18n.js). Only the agents' own words are sent as text.
+function pushActivity(task, kind, code, args = {}, text = '') {
+  const entry = { seq: ++activitySeq, at: new Date().toISOString(), task, kind, code, args, text };
   activity.push(entry);
   if (activity.length > MAX_ACTIVITY) activity = activity.slice(-MAX_ACTIVITY);
   broadcast({ type: 'activity', entry });
@@ -118,18 +120,18 @@ function rel(p) {
 function describeTool(name, input = {}) {
   switch (name) {
     case 'Read':
-      return ['read', `Lit ${rel(input.file_path)}`];
+      return ['read', 'read', { path: rel(input.file_path) }];
     case 'Edit':
     case 'Write':
-      return ['write', `Écrit ${rel(input.file_path)}`];
+      return ['write', 'write', { path: rel(input.file_path) }];
     case 'Glob':
-      return ['read', `Liste ${input.pattern || ''}`];
+      return ['read', 'list', { pattern: input.pattern || '' }];
     case 'Grep':
-      return ['read', `Cherche « ${input.pattern || ''} »`];
+      return ['read', 'search', { pattern: input.pattern || '' }];
     case 'Skill':
-      return ['skill', `Charge le skill ${input.skill || ''}`];
+      return ['skill', 'skill', { skill: input.skill || '' }];
     default:
-      return ['tool', `Outil ${name}`];
+      return ['tool', 'tool', { name }];
   }
 }
 
@@ -148,7 +150,7 @@ function handleStreamLine(task, line) {
       } else if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
         // Keep the feed readable: first paragraph only (final reports are long markdown).
         const text = block.text.trim().split(/\n\s*\n/)[0].replace(/[*`#]/g, '');
-        pushActivity(task, 'text', text.length > 280 ? `${text.slice(0, 280)}…` : text);
+        pushActivity(task, 'text', null, {}, text.length > 280 ? `${text.slice(0, 280)}…` : text);
       }
     }
   } else if (msg.type === 'result') {
@@ -163,7 +165,7 @@ function startRun(task) {
   if (runs[task].status === 'running') return false;
   const startedAt = new Date();
   runs[task] = { status: 'running', startedAt: startedAt.toISOString() };
-  pushActivity(task, 'start', `Routine démarrée (skill ${TASKS[task].skill})`);
+  pushActivity(task, 'start', 'start', { skill: TASKS[task].skill });
   broadcast({ type: 'state' });
 
   const prompt =
@@ -184,7 +186,7 @@ function startRun(task) {
   let finished = false;
   let timer = null;
 
-  const finish = (ok, note) => {
+  const finish = (ok, code, args) => {
     if (finished) return;
     finished = true;
     clearTimeout(timer);
@@ -193,25 +195,23 @@ function startRun(task) {
     run.status = ok && !run.agentError ? 'done' : 'error';
     run.endedAt = new Date().toISOString();
     run.durationMs = Date.now() - startedAt.getTime();
-    pushActivity(task, run.status === 'done' ? 'end' : 'error', note);
+    pushActivity(task, run.status === 'done' ? 'end' : 'error', code, args);
     broadcast({ type: 'state' });
   };
-  const launchError = (err) =>
-    `Impossible de lancer « ${CLAUDE_BIN} » : ${err.message}. Indiquez le chemin de claude.exe dans DEMO_CLAUDE_BIN.`;
 
   let child;
   try {
     // No shell: the binary must be a real executable (not an npm .cmd shim on Windows).
     child = spawn(CLAUDE_BIN, args, { cwd: ROOT, env, windowsHide: true });
   } catch (err) {
-    finish(false, launchError(err));
+    finish(false, 'launchError', { bin: CLAUDE_BIN, message: err.message });
     return true;
   }
   children.set(task, child);
 
   timer = setTimeout(() => {
     child.kill();
-    finish(false, 'Routine interrompue : délai dépassé');
+    finish(false, 'timeout');
   }, RUN_TIMEOUT_MS);
 
   child.stdout.setEncoding('utf8');
@@ -228,11 +228,11 @@ function startRun(task) {
   child.stderr.on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-2000);
   });
-  child.on('error', (err) => finish(false, launchError(err)));
+  child.on('error', (err) => finish(false, 'launchError', { bin: CLAUDE_BIN, message: err.message }));
   child.on('close', (code) => {
     if (buffer.trim()) handleStreamLine(task, buffer.trim());
-    if (code === 0) finish(true, 'Routine terminée');
-    else finish(false, `Routine en échec (code ${code})${stderr.trim() ? ` : ${stderr.trim().slice(-300)}` : ''}`);
+    if (code === 0) finish(true, 'done');
+    else finish(false, 'failed', { code, detail: stderr.trim().slice(-300) });
   });
   child.stdin.on('error', () => {});
   child.stdin.end(prompt);
@@ -244,7 +244,7 @@ async function applyDrift() {
   const after = before.replace('within 72 hours', 'within 12 hours').replace('>72 hours', '>12 hours');
   if (after === before) return false;
   await fsp.writeFile(POLICY_FILE, after);
-  pushActivity('compliance', 'drift', 'Politique modifiée : notification de faille 72 h → 12 h');
+  pushActivity('compliance', 'drift', 'drift');
   return true;
 }
 
@@ -259,7 +259,7 @@ async function resetData() {
 
 // Serialises the state-changing endpoints: a run must not start while a reset is rewriting issues/.
 async function exclusive(res, action) {
-  if (busy || anyRunning()) return sendJson(res, 409, { error: 'Une routine est déjà en cours.' });
+  if (busy || anyRunning()) return sendJson(res, 409, { code: 'busy', error: 'A routine is already running.' });
   busy = true;
   try {
     return await action();
@@ -340,7 +340,7 @@ async function handle(req, res) {
     }
     if (url.pathname === '/api/drift') {
       return exclusive(res, async () => {
-        if (!(await applyDrift())) return sendJson(res, 409, { error: 'La politique a déjà été modifiée.' });
+        if (!(await applyDrift())) return sendJson(res, 409, { code: 'alreadyDrifted', error: 'The policy has already been changed.' });
         startRun('compliance');
         return sendJson(res, 202, { started: ['compliance'] });
       });

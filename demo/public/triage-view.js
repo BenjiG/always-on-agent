@@ -10,7 +10,8 @@ document.getElementById('btn-triage-fullscreen').addEventListener('click', () =>
 });
 
 try {
-  const scene = await createTriageScene(stage);
+  const onEvent = (detail) => document.dispatchEvent(new CustomEvent('triage-fx', { detail }));   // sounds live in fun.js
+  const scene = await createTriageScene(stage, { onEvent });
   const push = () => window.triageModel && scene.update(window.triageModel);
   document.addEventListener('triage-model', push);
   push();
@@ -19,6 +20,6 @@ try {
   console.error(error);
   const message = document.createElement('p');
   message.className = 'triage-error';
-  message.textContent = `Scène 3D indisponible : ${error.message}`;
+  message.textContent = t('err.scene', { message: error.message });
   stage.append(message);
 }

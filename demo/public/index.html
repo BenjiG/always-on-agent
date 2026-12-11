@@ -15,14 +15,24 @@
       <span class="pulse" id="pulse" aria-hidden="true"></span>
       <div>
         <h1>Always-On Ops Agent</h1>
-        <p id="status-line">En veille</p>
+        <p id="status-line"></p>
       </div>
     </div>
+    <div class="score" id="score" role="group" data-i18n-aria-label="score.aria">
+      <span class="score-level" id="score-level"></span>
+      <span class="score-points"><b id="score-value">0</b> <span data-i18n="score.pts"></span></span>
+      <span class="score-bar" aria-hidden="true"><i id="score-fill"></i></span>
+    </div>
     <div class="actions">
-      <button class="btn primary" id="btn-run">Lancer la routine</button>
-      <button class="btn" id="btn-drift" title="Durcit la politique (notification de faille : 72 h → 12 h) puis relance le contrôle de conformité">Simuler une dérive de politique</button>
-      <button class="btn ghost" id="btn-reset">Réinitialiser</button>
-      <button class="btn ghost icon" id="btn-theme" aria-label="Basculer le thème clair / sombre">◐</button>
+      <button class="btn primary" id="btn-run" data-i18n="btn.run"></button>
+      <button class="btn" id="btn-drift" data-i18n="btn.drift" data-i18n-title="btn.drift.title"></button>
+      <button class="btn ghost" id="btn-reset" data-i18n="btn.reset"></button>
+      <div class="lang" role="group" data-i18n-aria-label="lang.aria">
+        <button class="btn ghost" data-lang="fr" lang="fr">FR</button>
+        <button class="btn ghost" data-lang="en" lang="en">EN</button>
+      </div>
+      <button class="btn ghost icon" id="btn-sound"></button>
+      <button class="btn ghost icon" id="btn-theme" data-i18n-aria-label="btn.theme">◐</button>
     </div>
   </header>
 
@@ -30,24 +40,25 @@
 
   <main class="layout">
     <div class="main">
-      <section class="tiles" id="tiles" aria-label="Indicateurs"></section>
+      <section class="tiles" id="tiles" data-i18n-aria-label="tiles.aria"></section>
+      <ul class="trophies" id="badges" data-i18n-aria-label="badges.aria"></ul>
 
       <section class="card">
         <div class="card-head">
           <div>
-            <h2>Centre de tri</h2>
-            <p class="sub">Un cube par ticket : il s'allume sous le portique quand l'agent le trie, puis un fil le relie au déploiement suspecté.</p>
+            <h2 data-i18n="sort.title"></h2>
+            <p class="sub" data-i18n="sort.sub"></p>
           </div>
-          <button class="btn ghost" id="btn-triage-fullscreen">Plein écran</button>
+          <button class="btn ghost" id="btn-triage-fullscreen" data-i18n="btn.fullscreen"></button>
         </div>
-        <div id="triage-stage" class="triage-stage" role="img" aria-label="Animation 3D du tri des tickets. Les mêmes informations figurent dans la frise et la liste des tickets ci-dessous.">
+        <div id="triage-stage" class="triage-stage" role="img" data-i18n-aria-label="sort.aria">
           <ul class="triage-legend" aria-hidden="true">
-            <li><span class="swatch untriaged"></span>Non trié</li>
+            <li><span class="swatch untriaged"></span><span data-i18n="legend.untriaged"></span></li>
             <li><span class="swatch p0"></span>P0</li>
             <li><span class="swatch p1"></span>P1</li>
             <li><span class="swatch p2"></span>P2</li>
             <li><span class="swatch p3"></span>P3</li>
-            <li><span class="swatch other"></span>Hors incident</li>
+            <li><span class="swatch other"></span><span data-i18n="legend.other"></span></li>
           </ul>
         </div>
       </section>
@@ -55,19 +66,19 @@
       <section class="card">
         <div class="card-head">
           <div>
-            <h2>Incidents et déploiements</h2>
-            <p class="sub">Chaque ticket est placé à son heure d'ouverture, chaque déploiement sur la ligne de son service (UTC).</p>
+            <h2 data-i18n="tl.title"></h2>
+            <p class="sub" data-i18n="tl.sub"></p>
           </div>
-          <ul class="legend" aria-label="Légende">
-            <li><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" class="lg-ticket"/></svg>Ticket</li>
-            <li><svg width="14" height="14" aria-hidden="true"><rect x="3" y="3" width="8" height="8" transform="rotate(45 7 7)" class="lg-deploy"/></svg>Déploiement</li>
-            <li><svg width="22" height="14" aria-hidden="true"><path d="M1 7H21" class="lg-cause"/></svg>Cause suspectée</li>
-            <li><svg width="22" height="14" aria-hidden="true"><path d="M1 12C5 1 17 1 21 12" class="lg-related"/></svg>Même cause</li>
+          <ul class="legend" data-i18n-aria-label="tl.legend">
+            <li><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" class="lg-ticket"/></svg><span data-i18n="tl.ticket"></span></li>
+            <li><svg width="14" height="14" aria-hidden="true"><rect x="3" y="3" width="8" height="8" transform="rotate(45 7 7)" class="lg-deploy"/></svg><span data-i18n="tl.deploy"></span></li>
+            <li><svg width="22" height="14" aria-hidden="true"><path d="M1 7H21" class="lg-cause"/></svg><span data-i18n="tl.cause"></span></li>
+            <li><svg width="22" height="14" aria-hidden="true"><path d="M1 12C5 1 17 1 21 12" class="lg-related"/></svg><span data-i18n="tl.same"></span></li>
           </ul>
         </div>
         <div id="timeline" class="timeline"></div>
         <details class="table-view">
-          <summary>Vue tableau</summary>
+          <summary data-i18n="tl.table"></summary>
           <div id="timeline-table"></div>
         </details>
       </section>
@@ -75,8 +86,8 @@
       <section class="card">
         <div class="card-head">
           <div>
-            <h2>Tickets</h2>
-            <p class="sub">L'agent écrit la sévérité, les labels et son analyse directement dans chaque fichier <code>issues/*.json</code>.</p>
+            <h2 data-i18n="tk.title"></h2>
+            <p class="sub" data-i18n-html="tk.sub"></p>
           </div>
         </div>
         <div id="tickets" class="tickets"></div>
@@ -85,7 +96,7 @@
       <section class="card">
         <div class="card-head">
           <div>
-            <h2>Conformité des contrats fournisseurs</h2>
+            <h2 data-i18n="cp.title"></h2>
             <p class="sub" id="matrix-sub"></p>
           </div>
         </div>
@@ -94,11 +105,11 @@
       </section>
     </div>
 
-    <aside class="side card" aria-label="Activité des agents">
+    <aside class="side card" data-i18n-aria-label="act.aria">
       <div class="card-head">
         <div>
-          <h2>Activité en direct</h2>
-          <p class="sub" id="activity-sub">Aucune routine lancée</p>
+          <h2 data-i18n="act.title"></h2>
+          <p class="sub" id="activity-sub"></p>
         </div>
       </div>
       <ol id="activity" class="activity" aria-live="polite"></ol>
@@ -106,6 +117,9 @@
   </main>
 
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <div id="toasts" class="toasts"></div>
+  <script src="/i18n.js"></script>
+  <script src="/fun.js"></script>
   <script src="/app.js"></script>
   <script type="module" src="/triage-view.js"></script>
 </body>

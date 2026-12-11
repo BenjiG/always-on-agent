@@ -4,29 +4,24 @@ const $ = (sel) => document.querySelector(sel);
 const esc = (value) =>
   String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
-const RULES = [
-  ['data-residency', 'Résidence des données'],
-  ['audit-rights', "Droits d'audit"],
-  ['termination', 'Résiliation'],
-  ['liability-cap', 'Plafond de responsabilité'],
-  ['subprocessors', 'Sous-traitants'],
-  ['breach-notification', 'Notification de faille'],
-  ['governing-law', 'Droit applicable'],
-];
-const TASK_LABEL = { triage: 'Triage', compliance: 'Conformité' };
-const SEVERITY_LABEL = { P0: 'P0 · critique', P1: 'P1 · majeur', P2: 'P2 · modéré', P3: 'P3 · mineur' };
-const CELL = {
-  violation: ['✕', 'Violation'],
-  ambiguous: ['!', 'À revoir'],
-  compliant: ['✓', 'Conforme'],
-  pending: ['…', 'Analyse…'],
-  unknown: ['–', 'Non analysé'],
-};
+// Every label shown to the user comes from i18n.js (`t`); these are the keys it is looked up by.
+const RULES = ['data-residency', 'audit-rights', 'termination', 'liability-cap', 'subprocessors', 'breach-notification', 'governing-law'];
+const CELL_ICON = { violation: '✕', ambiguous: '!', compliant: '✓', pending: '…', unknown: '–' };
 const DAY = 86_400_000;
 
-const fmtDateTime = new Intl.DateTimeFormat('fr-FR', { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-const fmtDay = new Intl.DateTimeFormat('fr-FR', { timeZone: 'UTC', day: 'numeric', month: 'short' });
-const fmtClock = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const taskLabel = (task) => (I18n.has(`task.${task}`) ? t(`task.${task}`) : task);
+const severityLabel = (sev) => (I18n.has(`sev.${sev}`) ? t(`sev.${sev}`) : sev);
+const ruleLabel = (rule) => (I18n.has(`rule.${rule}`) ? t(`rule.${rule}`) : rule);
+
+let fmtDateTime;
+let fmtDay;
+let fmtClock;
+function setLocale() {
+  fmtDateTime = new Intl.DateTimeFormat(I18n.locale, { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  fmtDay = new Intl.DateTimeFormat(I18n.locale, { timeZone: 'UTC', day: 'numeric', month: 'short' });
+  fmtClock = new Intl.DateTimeFormat(I18n.locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+setLocale();
 const when = (iso) => `${fmtDateTime.format(new Date(iso))} UTC`;
 
 let state = null;
@@ -39,15 +34,16 @@ const issueHashes = new Map();
 const cellKinds = new Map();
 const seenLinks = new Set();
 const openTickets = new Set();
+const tileValues = new Map();
 
 // ---------- derive ----------
 
 function parseFields(body) {
   const fields = [];
-  const re = /\*\*([^*\n]+?):\*\*[ \t]*([\s\S]*?)(?=\n\s*\*\*[^*\n]+?:\*\*|$)/g;
+  const re = /\*\*([^*\n]+?):\*\*[ \tk]*([\s\S]*?)(?=\n\s*\*\*[^*\n]+?:\*\*|$)/g;
   let m;
   while ((m = re.exec(body))) fields.push({ key: m[1].trim(), value: m[2].trim() });
-  return fields.length ? fields : [{ key: 'Analyse', value: body.trim() }];
+  return fields.length ? fields : [{ key: t('tk.analysis'), value: body.trim() }];
 }
 
 // The triage skill writes suspected deploys as "<service> <version> (...)" entries separated by ";".
@@ -86,8 +82,8 @@ function derive(s) {
   });
 
   const relatedPairs = new Map();
-  for (const t of tickets) {
-    for (const other of t.related) relatedPairs.set([t.issue.id, other].sort().join('|'), [t.issue.id, other].sort());
+  for (const tk of tickets) {
+    for (const other of tk.related) relatedPairs.set([tk.issue.id, other].sort().join('|'), [tk.issue.id, other].sort());
   }
 
   const cells = new Map();
@@ -115,6 +111,9 @@ function setSection(name, signature, render) {
   signatures[name] = signature;
   render();
 }
+
+const stateLabel = (tk) => t(tk.triaged ? 'state.other' : 'state.untriaged');
+const th = (...keys) => keys.map((key) => `<th>${esc(t(`th.${key}`))}</th>`).join('');
 
 function inline(text) {
   return esc(text)
@@ -148,41 +147,47 @@ function renderHeader() {
   const parts = Object.entries(runs)
     .filter(([, r]) => r.status !== 'idle')
     .map(([task, r]) => {
-      if (r.status === 'running') return `${TASK_LABEL[task]} en cours · ${duration(Date.now() - new Date(r.startedAt))}`;
-      if (r.status === 'error') return `${TASK_LABEL[task]} en échec`;
-      return `${TASK_LABEL[task]} terminé en ${duration(r.durationMs)}`;
+      if (r.status === 'running') return t('status.running', { task: taskLabel(task), time: duration(Date.now() - new Date(r.startedAt)) });
+      if (r.status === 'error') return t('status.error', { task: taskLabel(task) });
+      return t('status.done', { task: taskLabel(task), time: duration(r.durationMs) });
     });
-  $('#status-line').textContent = parts.length ? parts.join('  ·  ') : 'En veille — aucune routine lancée';
+  $('#status-line').textContent = parts.length ? parts.join('  ·  ') : t('status.idle');
   $('#pulse').classList.toggle('on', running);
   $('#btn-run').disabled = running;
   $('#btn-reset').disabled = running;
   $('#btn-drift').disabled = running || state.policy.drifted;
-  $('#activity-sub').textContent = running
-    ? 'Les agents travaillent sans intervention'
+  $('#activity-sub').textContent = t(running
+    ? 'act.sub.running'
     : Object.values(runs).some((r) => r.status === 'error')
-      ? 'Routine en échec — voir le détail ci-dessous'
+      ? 'act.sub.error'
       : parts.length
-      ? 'Routine terminée'
-      : 'Aucune routine lancée';
+      ? 'act.sub.done'
+      : 'act.sub.none');
 }
 
 function renderTiles() {
   const { tickets, relatedPairs, cells, comp } = view;
-  const triaged = tickets.filter((t) => t.triaged).length;
-  const linked = tickets.filter((t) => t.suspects.length).length;
+  const triaged = tickets.filter((tk) => tk.triaged).length;
+  const linked = tickets.filter((tk) => tk.suspects.length).length;
   const violations = [...cells.values()].filter((c) => c.kind === 'violation').length;
   const human =
-    tickets.filter((t) => t.labels.includes('needs-human')).length +
+    tickets.filter((tk) => tk.labels.includes('needs-human')).length +
     comp.filter((i) => i.status === 'open' && (i.labels || []).includes('needs-human')).length;
   const checks = state.contracts.length * RULES.length;
+  const others = tickets.filter((x) => x.labels.includes('not-an-incident')).length;
   const tiles = [
-    ['Tickets triés', `${triaged}<small> / ${tickets.length}</small>`, triaged ? `${tickets.filter((t) => t.labels.includes('not-an-incident')).length} classé(s) hors incident` : 'En attente de la routine'],
-    ['Tickets reliés à un déploiement', linked, relatedPairs.length ? `${relatedPairs.length} paire(s) de tickets de même cause` : ''],
-    ['Violations contractuelles', violations, view.fallback === 'unknown' ? (cells.size ? 'Analyse antérieure — relancez la routine' : 'Contrats non analysés') : view.fallback === 'pending' ? 'Analyse en cours…' : `sur ${checks} contrôles (contrats × règles)`],
-    ['À valider par un humain', human, human ? 'Signalés needs-human par les agents' : ''],
+    ['triaged', `${triaged}<small> / ${tickets.length}</small>`, triaged ? t('tile.triaged.hint', { n: others }) : t('tile.triaged.wait')],
+    ['linked', linked, relatedPairs.length ? t('tile.linked.hint', { n: relatedPairs.length }) : ''],
+    ['violations', violations, view.fallback === 'unknown' ? t(cells.size ? 'tile.violations.stale' : 'tile.violations.none') : view.fallback === 'pending' ? t('tile.violations.pending') : t('tile.violations.of', { n: checks })],
+    ['human', human, human ? t('tile.human.hint') : ''],
   ];
   $('#tiles').innerHTML = tiles
-    .map(([label, value, hint]) => `<div class="tile"><div class="label">${esc(label)}</div><div class="value">${value}</div><div class="hint">${esc(hint)}</div></div>`)
+    .map(([id, value, hint]) => {
+      // A figure that just changed pops, so the eye catches what the agents moved.
+      const bump = !firstRender && tileValues.has(id) && tileValues.get(id) !== String(value);
+      tileValues.set(id, String(value));
+      return `<div class="tile"><div class="label">${esc(t(`tile.${id}`))}</div><div class="value${bump ? ' bump' : ''}">${value}</div><div class="hint">${esc(hint)}</div></div>`;
+    })
     .join('');
 }
 
@@ -194,17 +199,18 @@ function publishTriage() {
   window.triageModel = {
     tickets: [...view.tickets]
       .sort((a, b) => new Date(a.issue.opened_at) - new Date(b.issue.opened_at))
-      .map((t) => ({
-        id: t.issue.id,
-        kind: t.labels.includes('not-an-incident') ? 'other' : 'incident',
-        severity: t.issue.severity,
-        triaged: t.triaged,
-        labels: t.labels,
-        deploys: t.suspects.map(key),
+      .map((tk) => ({
+        id: tk.issue.id,
+        kind: tk.labels.includes('not-an-incident') ? 'other' : 'incident',
+        severity: tk.issue.severity,
+        triaged: tk.triaged,
+        labels: tk.labels,
+        deploys: tk.suspects.map(key),
       })),
     deploys: [...state.deploys]
       .sort((a, b) => new Date(a.deployed_at) - new Date(b.deployed_at))
       .map((d) => ({ key: key(d), service: d.service, version: d.version, deployedAt: d.deployed_at })),
+    otherLabel: t('sticker.other'),
   };
   document.dispatchEvent(new Event('triage-model'));
 }
@@ -220,9 +226,9 @@ function renderTimeline() {
 
   const deploys = [...state.deploys].sort((a, b) => new Date(b.deployed_at) - new Date(a.deployed_at));
   const services = [...new Set(deploys.map((d) => d.service))];
-  const times = [...deploys.map((d) => +new Date(d.deployed_at)), ...tickets.map((t) => +new Date(t.issue.opened_at))];
+  const times = [...deploys.map((d) => +new Date(d.deployed_at)), ...tickets.map((tk) => +new Date(tk.issue.opened_at))];
   if (!times.length) {
-    el.innerHTML = '<p class="sub">Aucune donnée.</p>';
+    el.innerHTML = `<p class="sub">${esc(t('tl.empty'))}</p>`;
     return;
   }
   const t0 = Math.floor(Math.min(...times) / DAY) * DAY;
@@ -236,10 +242,10 @@ function renderTimeline() {
   const H = bottom + M.b;
   const dayW = plotW / days;
   const shortIds = dayW * 0.7 < 100;
-  const suspectKeys = new Set(tickets.flatMap((t) => t.suspects.map((d) => `${d.service} ${d.version}`)));
-  const ticketX = new Map(tickets.map((t) => [t.issue.id, x(t.issue.opened_at)]));
+  const suspectKeys = new Set(tickets.flatMap((tk) => tk.suspects.map((d) => `${d.service} ${d.version}`)));
+  const ticketX = new Map(tickets.map((tk) => [tk.issue.id, x(tk.issue.opened_at)]));
 
-  let svg = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="group" aria-label="Frise chronologique des tickets et des déploiements">`;
+  let svg = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="group" aria-label="${esc(t('tl.aria'))}">`;
 
   // grid, axis, row labels
   const tickEvery = dayW < 46 ? 2 : 1;
@@ -250,7 +256,7 @@ function renderTimeline() {
   }
   svg += `<line class="tl-axis" x1="${M.l}" x2="${W - M.r}" y1="${bottom}" y2="${bottom}"/>`;
   svg += `<line class="tl-row" x1="0" x2="${W - M.r}" y1="${ticketY + RH / 2}" y2="${ticketY + RH / 2}"/>`;
-  svg += `<text class="tl-rowlabel strong" x="0" y="${ticketY + 4}">Tickets</text>`;
+  svg += `<text class="tl-rowlabel strong" x="0" y="${ticketY + 4}">${esc(t('tl.tickets'))}</text>`;
   services.forEach((service, i) => {
     svg += `<text class="tl-rowlabel" x="0" y="${rowY(i + 1) + 4}">${esc(service)}</text>`;
   });
@@ -261,13 +267,13 @@ function renderTimeline() {
     seenLinks.add(key);
     return fresh ? `${base} draw` : base;
   };
-  for (const t of tickets) {
-    for (const d of t.suspects) {
-      const tx = ticketX.get(t.issue.id);
+  for (const tk of tickets) {
+    for (const d of tk.suspects) {
+      const tx = ticketX.get(tk.issue.id);
       const dx = x(d.deployed_at);
       const dy = rowY(services.indexOf(d.service) + 1);
       const mid = (ticketY + dy) / 2;
-      svg += `<path class="${linkClass(`c|${t.issue.id}|${d.service}`, t.lowConfidence ? 'tl-cause weak' : 'tl-cause')}" pathLength="1" d="M${tx} ${ticketY + 9}C${tx} ${mid} ${dx} ${mid} ${dx} ${dy - 8}"/>`;
+      svg += `<path class="${linkClass(`c|${tk.issue.id}|${d.service}`, tk.lowConfidence ? 'tl-cause weak' : 'tl-cause')}" pathLength="1" d="M${tx} ${ticketY + 9}C${tx} ${mid} ${dx} ${mid} ${dx} ${dy - 8}"/>`;
     }
   }
   for (const [a, b] of relatedPairs) {
@@ -275,7 +281,7 @@ function renderTimeline() {
     const xb = ticketX.get(b);
     const y = ticketY - 27;
     svg += `<path class="${linkClass(`r|${a}|${b}`, 'tl-related')}" pathLength="1" d="M${xa} ${y}Q${(xa + xb) / 2} ${y - 28} ${xb} ${y}"/>`;
-    svg += `<text class="tl-related-label" x="${(xa + xb) / 2}" y="${y - 19}" text-anchor="middle">même cause</text>`;
+    svg += `<text class="tl-related-label" x="${(xa + xb) / 2}" y="${y - 19}" text-anchor="middle">${esc(t('tl.sameLabel'))}</text>`;
   }
 
   // deploy marks
@@ -284,53 +290,53 @@ function renderTimeline() {
     const dy = rowY(services.indexOf(d.service) + 1);
     const suspect = suspectKeys.has(`${d.service} ${d.version}`);
     const left = dx + 13 + d.version.length * 6.5 > W - 4; // flip the label only when it would overflow the chart
-    const body = `${when(d.deployed_at)}\n${d.summary}\nRollback : ${d.rollback_available ? `disponible (${d.last_known_good})` : 'indisponible'}`;
+    const body = `${when(d.deployed_at)}\n${d.summary}\n${d.rollback_available ? t('tl.rollback.yes', { version: d.last_known_good }) : t('tl.rollback.no')}`;
     svg += `<rect class="tl-deploy${suspect ? ' suspect' : ''}" x="${dx - 6}" y="${dy - 6}" width="12" height="12" rx="1.5" transform="rotate(45 ${dx} ${dy})"/>`;
     svg += `<text class="tl-label${suspect ? '' : ' muted'}" x="${left ? dx - 13 : dx + 13}" y="${dy + 4}" text-anchor="${left ? 'end' : 'start'}">${esc(d.version)}</text>`;
-    svg += `<circle class="tl-hit" cx="${dx}" cy="${dy}" r="14" tabindex="0" role="img" aria-label="${esc(`Déploiement ${d.service} ${d.version}, ${body}`)}" data-title="${esc(`${d.service} ${d.version}`)}" data-body="${esc(body)}"/><circle class="tl-focus" cx="${dx}" cy="${dy}" r="12"/>`;
+    svg += `<circle class="tl-hit" cx="${dx}" cy="${dy}" r="14" tabindex="0" role="img" aria-label="${esc(`${t('tl.deployTip', { name: `${d.service} ${d.version}` })}, ${body}`)}" data-title="${esc(`${d.service} ${d.version}`)}" data-body="${esc(body)}"/><circle class="tl-focus" cx="${dx}" cy="${dy}" r="12"/>`;
   }
 
   // ticket marks — neighbouring labels that would overlap are pushed apart
-  const ticketLabel = (t) => {
-    const id = shortIds ? t.issue.id.replace('PROD-', '') : t.issue.id;
-    return t.issue.severity ? `${id} · ${t.issue.severity}` : id;
+  const ticketLabel = (tk) => {
+    const id = shortIds ? tk.issue.id.replace('PROD-', '') : tk.issue.id;
+    return tk.issue.severity ? `${id} · ${tk.issue.severity}` : id;
   };
   const byX = [...tickets].sort((a, b) => ticketX.get(a.issue.id) - ticketX.get(b.issue.id));
   const anchors = new Map();
-  byX.forEach((t, i) => {
+  byX.forEach((tk, i) => {
     const next = byX[i + 1];
     if (!next) return;
-    const gap = ticketX.get(next.issue.id) - ticketX.get(t.issue.id);
-    if (gap < (ticketLabel(t).length + ticketLabel(next).length) * 3.2 + 8) {
-      anchors.set(t.issue.id, ['end', 9]);
+    const gap = ticketX.get(next.issue.id) - ticketX.get(tk.issue.id);
+    if (gap < (ticketLabel(tk).length + ticketLabel(next).length) * 3.2 + 8) {
+      anchors.set(tk.issue.id, ['end', 9]);
       anchors.set(next.issue.id, ['start', -9]);
     }
   });
-  for (const t of tickets) {
-    const { issue } = t;
+  for (const tk of tickets) {
+    const { issue } = tk;
     const tx = ticketX.get(issue.id);
     const sev = issue.severity;
     const [anchor, shift] = anchors.get(issue.id) || ['middle', 0];
-    const status = sev ? SEVERITY_LABEL[sev] || sev : t.triaged ? 'hors incident' : 'non trié';
-    const body = `${issue.title}\nOuvert le ${when(issue.opened_at)}\nSévérité : ${status}`;
+    const status = sev ? severityLabel(sev) : stateLabel(tk);
+    const body = `${issue.title}\n${t('tl.opened', { when: when(issue.opened_at) })}\n${t('tl.severity', { status })}`;
     svg += `<circle class="tl-ticket ${sev ? `sev-${esc(sev)}` : 'untriaged'}" cx="${tx}" cy="${ticketY}" r="7"/>`;
-    svg += `<text class="tl-label" x="${tx + shift}" y="${ticketY - 13}" text-anchor="${anchor}">${esc(ticketLabel(t))}</text>`;
-    svg += `<circle class="tl-hit" cx="${tx}" cy="${ticketY}" r="14" tabindex="0" role="img" aria-label="${esc(`Ticket ${issue.id}, ${body}`)}" data-title="${esc(issue.id)}" data-body="${esc(body)}" data-ticket="${esc(issue.id)}"/><circle class="tl-focus" cx="${tx}" cy="${ticketY}" r="12"/>`;
+    svg += `<text class="tl-label" x="${tx + shift}" y="${ticketY - 13}" text-anchor="${anchor}">${esc(ticketLabel(tk))}</text>`;
+    svg += `<circle class="tl-hit" cx="${tx}" cy="${ticketY}" r="14" tabindex="0" role="img" aria-label="${esc(`${t('tl.ticketTip', { id: issue.id })}, ${body}`)}" data-title="${esc(issue.id)}" data-body="${esc(body)}" data-ticket="${esc(issue.id)}"/><circle class="tl-focus" cx="${tx}" cy="${ticketY}" r="12"/>`;
   }
 
   el.innerHTML = `${svg}</svg>`;
 
   $('#timeline-table').innerHTML =
-    `<table><thead><tr><th>Ticket</th><th>Ouvert (UTC)</th><th>Sévérité</th><th>Déploiement suspecté</th><th>Confiance</th><th>Même cause que</th></tr></thead><tbody>${tickets
+    `<table><thead><tr>${th('ticket', 'opened', 'severity', 'suspect', 'confidence', 'sameAs')}</tr></thead><tbody>${tickets
       .map(
-        (t) =>
-          `<tr><td>${esc(t.issue.id)}</td><td class="num">${esc(when(t.issue.opened_at))}</td><td>${esc(t.issue.severity || (t.triaged ? 'hors incident' : 'non trié'))}</td><td>${esc(t.suspects.map((d) => `${d.service} ${d.version}`).join(', ') || '—')}</td><td>${esc(t.fields.find((f) => f.key.toLowerCase() === 'confidence')?.value || '—')}</td><td>${esc(t.related.join(', ') || '—')}</td></tr>`,
+        (tk) =>
+          `<tr><td>${esc(tk.issue.id)}</td><td class="num">${esc(when(tk.issue.opened_at))}</td><td>${esc(tk.issue.severity || stateLabel(tk))}</td><td>${esc(tk.suspects.map((d) => `${d.service} ${d.version}`).join(', ') || '—')}</td><td>${esc(tk.fields.find((f) => f.key.toLowerCase() === 'confidence')?.value || '—')}</td><td>${esc(tk.related.join(', ') || '—')}</td></tr>`,
       )
       .join('')}</tbody></table>` +
-    `<table><thead><tr><th>Service</th><th>Version</th><th>Déployé (UTC)</th><th>Rollback</th><th>Résumé</th></tr></thead><tbody>${deploys
+    `<table><thead><tr>${th('service', 'version', 'deployed', 'rollback', 'summary')}</tr></thead><tbody>${deploys
       .map(
         (d) =>
-          `<tr><td>${esc(d.service)}</td><td>${esc(d.version)}</td><td class="num">${esc(when(d.deployed_at))}</td><td>${d.rollback_available ? `oui (${esc(d.last_known_good)})` : 'non'}</td><td>${esc(d.summary)}</td></tr>`,
+          `<tr><td>${esc(d.service)}</td><td>${esc(d.version)}</td><td class="num">${esc(when(d.deployed_at))}</td><td>${d.rollback_available ? `${esc(t('yes'))} (${esc(d.last_known_good)})` : esc(t('no'))}</td><td>${esc(d.summary)}</td></tr>`,
       )
       .join('')}</tbody></table>`;
 }
@@ -339,28 +345,28 @@ function renderTimeline() {
 
 function renderTickets() {
   $('#tickets').innerHTML = view.tickets
-    .map((t) => {
-      const { issue } = t;
+    .map((tk) => {
+      const { issue } = tk;
       const hash = JSON.stringify(issue);
       const changed = !firstRender && issueHashes.has(issue.id) && issueHashes.get(issue.id) !== hash;
       issueHashes.set(issue.id, hash);
       const sev = issue.severity;
       const badge = sev
-        ? `<span class="badge"><span class="dot sev-${esc(sev)}"></span>${esc(SEVERITY_LABEL[sev] || sev)}</span>`
-        : `<span class="badge pending">${t.triaged ? 'Hors incident' : 'Non trié'}</span>`;
-      const chips = t.labels
+        ? `<span class="badge"><span class="dot sev-${esc(sev)}"></span>${esc(severityLabel(sev))}</span>`
+        : `<span class="badge pending">${esc(t(tk.triaged ? 'tk.other' : 'tk.untriaged'))}</span>`;
+      const chips = tk.labels
         .map((l) => `<span class="chip${l === 'needs-human' ? ' human' : ''}">${esc(l)}</span>`)
         .join('');
-      const head = t.fields[0];
-      const analysis = t.fields.length
+      const head = tk.fields[0];
+      const analysis = tk.fields.length
         ? `<div class="analysis"><p class="excerpt">${inline(head.value)}</p>${
-            t.customerDraft ? `<div class="draft"><strong>Message client prêt à envoyer</strong><p>${inline(t.customerDraft)}</p></div>` : ''
-          }<details data-id="${esc(issue.id)}"${openTickets.has(issue.id) ? ' open' : ''}><summary>Analyse complète de l'agent</summary>${fieldList(t.fields)}</details></div>`
+            tk.customerDraft ? `<div class="draft"><strong>${esc(t('tk.draft'))}</strong><p>${inline(tk.customerDraft)}</p></div>` : ''
+          }<details data-id="${esc(issue.id)}"${openTickets.has(issue.id) ? ' open' : ''}><summary>${esc(t('tk.full'))}</summary>${fieldList(tk.fields)}</details></div>`
         : '';
       return `<article class="ticket${changed ? ' changed' : ''}" id="card-${esc(issue.id)}">
         <div class="ticket-top"><span class="ticket-id">${esc(issue.id)}</span>${badge}</div>
         <h3>${esc(issue.title)}</h3>
-        <div class="meta">Ouvert le ${esc(when(issue.opened_at))}${issue.assignee ? ` · ${esc(issue.assignee)}` : ''}</div>
+        <div class="meta">${esc(t('tl.opened', { when: when(issue.opened_at) }))}${issue.assignee ? ` · ${esc(issue.assignee)}` : ''}</div>
         ${chips ? `<div class="chips">${chips}</div>` : ''}
         ${analysis}
       </article>`;
@@ -377,16 +383,16 @@ function cellFor(file, rule) {
 function renderMatrix() {
   const { policy, contracts } = state;
   $('#matrix-sub').innerHTML =
-    `${contracts.length} contrats × ${RULES.length} règles de <code>compliance-policy.md</code>` +
-    (policy.drifted ? ` · <strong>politique modifiée depuis le dernier commit</strong>` : '');
+    t('cp.sub', { contracts: contracts.length, rules: RULES.length }) +
+    (policy.drifted ? ` · <strong>${esc(t('cp.drifted'))}</strong>` : '');
 
   const head = contracts
     .map((c) => `<th class="vendor" scope="col">${esc(c.vendor)}<small>${esc(c.file)}</small></th>`)
     .join('');
-  const rows = RULES.map(([rule, label]) => {
+  const rows = RULES.map((rule) => {
     const hint =
       rule === 'breach-notification' && policy.breachHours
-        ? `<small class="${policy.drifted ? 'drift' : ''}">délai maximal : ${policy.breachHours} h</small>`
+        ? `<small class="${policy.drifted ? 'drift' : ''}">${esc(t('cp.maxDelay', { hours: policy.breachHours }))}</small>`
         : '';
     const tds = contracts
       .map((c) => {
@@ -394,15 +400,15 @@ function renderMatrix() {
         const { kind } = cellFor(c.file, rule);
         const changed = !firstRender && cellKinds.has(key) && cellKinds.get(key) !== kind && kind !== 'pending';
         cellKinds.set(key, kind);
-        const [icon, text] = CELL[kind];
+        const [icon, text] = [CELL_ICON[kind], esc(t(`cell.${kind}`))];
         const cls = kind === 'pending' ? 'unknown' : kind;
         const inert = kind === 'unknown' || kind === 'pending';
         return `<td><button class="cell ${cls}${changed ? ' changed' : ''}" data-key="${esc(key)}" aria-pressed="${selectedCell === key}"${inert ? ' disabled' : ''}><span class="ico" aria-hidden="true">${icon}</span>${text}</button></td>`;
       })
       .join('');
-    return `<tr><th class="rule" scope="row">${esc(label)}${hint}</th>${tds}</tr>`;
+    return `<tr><th class="rule" scope="row">${esc(ruleLabel(rule))}${hint}</th>${tds}</tr>`;
   }).join('');
-  $('#matrix').innerHTML = `<table class="matrix"><thead><tr><th scope="col">Règle</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+  $('#matrix').innerHTML = `<table class="matrix"><thead><tr><th scope="col">${esc(t('cp.rule'))}</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
   renderMatrixDetail();
 }
 
@@ -414,17 +420,19 @@ function renderMatrixDetail() {
   }
   const [file, rule] = selectedCell.split('|');
   const { kind, issue } = cellFor(file, rule);
-  const ruleLabel = RULES.find(([r]) => r === rule)?.[1] || rule;
   el.hidden = false;
   el.innerHTML = issue
     ? `<h3>${esc(issue.id)} — ${esc(issue.title)}</h3>${fieldList(parseFields(String(issue.body || '')))}`
-    : `<h3>${esc(ruleLabel)} — ${esc(file)}</h3><p>${kind === 'compliant' ? "Aucun écart relevé par l'agent sur cette règle." : 'Pas encore analysé.'}</p>`;
+    : `<h3>${esc(ruleLabel(rule))} — ${esc(file)}</h3><p>${esc(t(kind === 'compliant' ? 'cp.none' : 'cp.notYet'))}</p>`;
 }
 
 // ---------- activity ----------
 
+// The server sends what happened as a code and its arguments; the sentence is built here, in the
+// page's language. Only the agents' own words (`text`) arrive as written.
 function activityItem(entry) {
-  return `<li class="k-${esc(entry.kind)}"><span class="who">${esc(TASK_LABEL[entry.task] || entry.task)}</span><span class="when">${esc(fmtClock.format(new Date(entry.at)))}</span><span class="what">${esc(entry.text)}</span></li>`;
+  const what = entry.code ? t(`act.${entry.code}`, entry.args) : entry.text;
+  return `<li class="k-${esc(entry.kind)}"><span class="who">${esc(taskLabel(entry.task))}</span><span class="when">${esc(fmtClock.format(new Date(entry.at)))}</span><span class="what">${esc(what)}</span></li>`;
 }
 
 const activitySignature = () => `${state.activityEpoch}|${state.activity.length}|${state.activity.at(-1)?.seq ?? 0}`;
@@ -435,7 +443,7 @@ function renderActivity() {
   const pinned = isPinned(el);
   el.innerHTML = state.activity.length
     ? state.activity.map(activityItem).join('')
-    : '<li class="empty">Lancez la routine : chaque lecture et chaque écriture des agents s\'affichera ici.</li>';
+    : `<li class="empty">${esc(t('act.empty'))}</li>`;
   if (pinned) el.scrollTop = el.scrollHeight;
 }
 
@@ -465,11 +473,12 @@ function render() {
   const scan = state.runs.compliance.status;
   renderHeader();
   setSection('tiles', issuesSig + scan + state.contracts.length, renderTiles);
-  setSection('triage', issuesSig + JSON.stringify(state.deploys), publishTriage);
+  setSection('triage', issuesSig + JSON.stringify(state.deploys) + I18n.lang, publishTriage);
   setSection('timeline', issuesSig + JSON.stringify(state.deploys) + $('#timeline').clientWidth, renderTimeline);
-  setSection('tickets', JSON.stringify(view.tickets.map((t) => t.issue)), renderTickets);
+  setSection('tickets', JSON.stringify(view.tickets.map((tk) => tk.issue)), renderTickets);
   setSection('matrix', JSON.stringify(view.comp) + scan + JSON.stringify(state.policy) + JSON.stringify(state.contracts) + selectedCell, renderMatrix);
   setSection('activity', activitySignature(), renderActivity);
+  Fun.update(view, state, firstRender);
   firstRender = false;
 }
 
@@ -489,7 +498,7 @@ async function refresh() {
       keepLiveActivity(previous);
       render();
     } catch (err) {
-      showBanner(`Lecture de l'état impossible : ${err.message}`);
+      showBanner(t('err.state', { message: err.message }));
     } finally {
       refreshing = null;
       if (refreshAgain) {
@@ -510,10 +519,10 @@ async function post(path, body = {}) {
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      showBanner(data.error || `Erreur ${res.status}`);
+      showBanner(I18n.has(`err.${data.code}`) ? t(`err.${data.code}`) : data.error || t('err.http', { status: res.status }));
     }
   } catch (err) {
-    showBanner(`Serveur injoignable : ${err.message}`);
+    showBanner(t('err.server', { message: err.message }));
   }
   refresh();
 }
@@ -536,6 +545,18 @@ const hideTip = () => ($('#tooltip').hidden = true);
 // ---------- events ----------
 
 function bind() {
+  I18n.apply();
+  Fun.init();
+  for (const button of document.querySelectorAll('[data-lang]')) {
+    button.addEventListener('click', () => I18n.set(button.dataset.lang));
+  }
+  // Everything is rendered from `state`: forget what was drawn and draw it again in the new language.
+  I18n.onChange(() => {
+    setLocale();
+    for (const name of Object.keys(signatures)) delete signatures[name];
+    if (state) render();
+  });
+
   $('#btn-run').addEventListener('click', () => post('/api/run', { tasks: ['triage', 'compliance'] }));
   $('#btn-drift').addEventListener('click', () => post('/api/drift'));
   $('#btn-reset').addEventListener('click', () => {

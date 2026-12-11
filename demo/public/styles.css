@@ -244,7 +244,62 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 }
 .tooltip strong { display: block; font-size: 12.5px; }
 
+/* ---------- fun: score, achievements, toasts, confetti ---------- */
+.lang { display: flex; }
+.lang .btn { padding: 8px 9px; }
+.lang .btn[aria-pressed="true"] { color: var(--text); background: var(--surface-2); }
+.btn:active:not(:disabled) { transform: scale(0.96); }
+
+.score { position: relative; display: grid; grid-template-columns: auto auto; align-items: baseline; gap: 2px 12px; margin-left: auto; }
+.score-level { font-size: 12px; color: var(--text-2); }
+.score-points { font-size: 13px; color: var(--text-2); text-align: right; font-variant-numeric: tabular-nums; }
+.score-points b { font-size: 17px; font-weight: 650; color: var(--text); }
+.score-bar { grid-column: 1 / -1; height: 4px; min-width: 180px; border-radius: 2px; background: var(--grid); overflow: hidden; }
+.score-bar i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--accent); transition: width 0.6s ease-out; }
+.score-gain { position: absolute; right: 0; top: 100%; font-weight: 650; color: var(--good); pointer-events: none; animation: gain 1.1s ease-out forwards; }
+@keyframes gain {
+  from { opacity: 0; transform: translateY(8px); }
+  25% { opacity: 1; }
+  to { opacity: 0; transform: translateY(-18px); }
+}
+
+.tile .value.bump { animation: bump 0.5s ease-out; }
+@keyframes bump {
+  35% { transform: scale(1.18); color: var(--accent); }
+}
+.tile .value { transform-origin: left center; }
+
+.trophies { list-style: none; display: flex; gap: 8px; flex-wrap: wrap; margin: 0; padding: 0; }
+.trophy { display: flex; align-items: center; gap: 6px; padding: 5px 11px 5px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); font-size: 12.5px; color: var(--text-2); cursor: default; }
+.trophy .ico { filter: grayscale(1); opacity: 0.45; }
+.trophy.unlocked { color: var(--text); border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+.trophy.unlocked .ico { filter: none; opacity: 1; }
+.trophy.fresh { animation: unlock 0.7s ease-out; }
+@keyframes unlock {
+  40% { transform: scale(1.14); box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 25%, transparent); }
+}
+
+.toasts { position: fixed; right: 20px; bottom: 20px; z-index: 30; display: grid; gap: 10px; pointer-events: none; }
+.toast { display: flex; align-items: center; gap: 12px; min-width: 260px; max-width: 340px; padding: 12px 16px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--accent); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28); color: var(--text); animation: toast-in 0.35s ease-out; }
+.toast.out { opacity: 0; transform: translateX(24px); transition: opacity 0.4s, transform 0.4s; }
+.toast .ico { font-size: 26px; }
+.toast small { display: block; font-size: 11px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.04em; }
+.toast strong { display: block; font-size: 14px; }
+.toast p { font-size: 12.5px; color: var(--text-2); }
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(14px) scale(0.96); }
+}
+.confetti { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 40; pointer-events: none; }
+
+/* A P0 lands in the triage center: the stage flashes red once. */
+.triage-stage.alert::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; animation: alert 1.1s ease-out forwards; }
+@keyframes alert {
+  from { box-shadow: inset 0 0 0 3px #ff2a3c, inset 0 0 60px rgba(255, 42, 60, 0.55); }
+  to { box-shadow: inset 0 0 0 3px transparent, inset 0 0 60px transparent; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .draw, .ticket.changed, .cell.changed, .pulse.on { animation: none; }
+  .draw, .ticket.changed, .cell.changed, .pulse.on, .tile .value.bump, .trophy.fresh, .toast, .score-gain { animation: none; }
+  .btn:active:not(:disabled) { transform: none; }
   .draw { stroke-dashoffset: 0; }
 }
