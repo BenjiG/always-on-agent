@@ -8,6 +8,10 @@
 //   tickets : [{ id, kind: 'incident' | 'other', severity, triaged, labels, deploys: [clé] }]
 //             dans l'ordre de la file (le plus ancien en tête)
 //   deploys : [{ key, service, version, deployedAt }] dans l'ordre d'affichage
+//   otherLabel : texte de l'étiquette des tickets hors incident (dépend de la langue)
+//
+// `onEvent({ type, ticket })` signale les moments de l'animation, pour les sons par exemple :
+// scan, label, divert, link, et busy / settled quand la scène se met en mouvement ou au repos.
 //
 // Le décor (assets/triage-center.glb, généré par demo/blender/build_scene.py) fournit les pièces
 // et les repères `TC_anchor_*` ; tout ce qui dépend des données (cubes, étiquettes, blocs deploy,
@@ -25,7 +29,6 @@ const OTHER_COLOR = '#9d6bff';            // hors incident (voie latérale)
 const UNKNOWN_SEVERITY_COLOR = '#6f8fb8';
 const colorFor = (ticket) =>
   (ticket.kind === 'incident' ? SEVERITY_COLORS[ticket.severity] ?? UNKNOWN_SEVERITY_COLOR : OTHER_COLOR);
-const stickerText = (ticket) => (ticket.kind === 'incident' ? ticket.severity ?? '?' : 'HORS');
 
 const BACKGROUND = 0x04060b;
 const SLOT_SPACING = 0.95;      // écart entre deux cubes à l'arrêt
@@ -38,7 +41,8 @@ const FONT = '"SF Mono", "JetBrains Mono", Menlo, Consolas, monospace';
 const damp = (rate, dt) => 1 - Math.exp(-rate * dt);
 const easeOutBack = (t) => 1 + 2.7 * (t - 1) ** 3 + 1.7 * (t - 1) ** 2;
 
-export async function createTriageScene(container, { assetUrl = 'assets/triage-center.glb' } = {}) {
+export async function createTriageScene(container, { assetUrl = 'assets/triage-center.glb', onEvent = () => {} } = {}) {
+  const emit = (type, ticket) => onEvent({ type, ticket: ticket && { id: ticket.vm.id, kind: ticket.vm.kind, severity: ticket.vm.severity } });
   // ---------------------------------------------------------------- rendu
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -159,7 +163,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
       mesh.add(label);
       deployGroup.add(mesh);
       deployBlocks.set(deploy.key, {
-        mesh, material, labelMaterial, glow: 0,
+        mesh, material, labelMaterial, glow: 0, ping: 0,
         // Les fils arrivent sous le bloc, au milieu : deux tickets, un même point.
         port: mesh.position.clone().add(new THREE.Vector3(0, -deployProto.size.y / 2, deployProto.size.z / 2)),
       });
@@ -179,6 +183,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
   let gantryBusy = false;
   let parkSequence = 0;
   let firstUpdate = true;
+  let otherLabel = 'HORS';
   const labelGeometry = new THREE.PlaneGeometry(ticketProto.size.x * 0.86, ticketProto.size.y * 0.86);
 
   function createTicket(vm) {
@@ -218,6 +223,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
       scale: 1, scaleTarget: 1,
       respawn: false, removing: false,
       labelProgress: -1,        // -1 : pas d'étiquette ; 0..1 : en train de se plaquer
+      squash: 0,                // écrasement du cube quand l'étiquette le frappe
       threads: new Map(),
     };
   }
@@ -227,7 +233,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
   function applyTriage(ticket) {
     ticket.material.emissive.set(colorFor(ticket.vm));
     ticket.labelMaterial.map?.dispose();
-    ticket.labelMaterial.map = makeTicketTexture(ticket.vm);
+    ticket.labelMaterial.map = makeTicketTexture(ticket.vm, ticket.vm.kind === 'incident' ? ticket.vm.severity ?? '?' : otherLabel);
     ticket.labelMaterial.needsUpdate = true;
   }
 
@@ -251,6 +257,8 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
 
   function update(model) {
     rebuildDeploys(model.deploys);
+    const relabel = Boolean(model.otherLabel) && model.otherLabel !== otherLabel;
+    if (relabel) otherLabel = model.otherLabel;
 
     const seen = new Set();
     // Au chargement, les tickets déjà triés sont posés directement, les plus sévères au bout.
@@ -289,7 +297,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
         ticket.scaleTarget = 0;
       } else {
         if (wanted !== ticket.zone && !ticket.path) park(ticket, wanted);
-        if (previous.severity !== vm.severity || previous.kind !== vm.kind || previous.labels.join() !== vm.labels.join()) {
+        if (relabel || previous.severity !== vm.severity || previous.kind !== vm.kind || previous.labels.join() !== vm.labels.join()) {
           applyTriage(ticket);
         }
       }
@@ -350,19 +358,20 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     const y = ticket.mesh.position.y;
     const at = (x) => new THREE.Vector3(x, y, anchor.scan.z);
     ticket.path = [
-      { to: at(scanX - SCAN_HALF_WIDTH), speed: SPEED.approach },
+      { to: at(scanX - SCAN_HALF_WIDTH), speed: SPEED.approach, onArrive: () => emit('scan', ticket) },
       { to: at(scanX + SCAN_HALF_WIDTH), speed: SPEED.scan },
       {
         to: onBelt(anchor.label), speed: SPEED.approach,
         onArrive: () => {
           showLabel(ticket, true);
+          emit('label', ticket);
           gantryBusy = false;
           if (zone === 'side') armOpen = true;
         },
       },
     ];
     if (zone === 'side') {
-      ticket.path.push({ to: onBelt(anchor.divert), speed: SPEED.cruise });
+      ticket.path.push({ to: onBelt(anchor.divert), speed: SPEED.cruise, onArrive: () => emit('divert', ticket) });
       ticket.path.push({ to: onBelt(anchor.side_a), speed: SPEED.cruise, yaw: sideYaw, onArrive: () => { armOpen = false; } });
     }
     ticket.path.push({ to: ticket.home, speed: SPEED.cruise, yaw: zone === 'side' ? sideYaw : 0 });
@@ -406,8 +415,10 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
 
   function animateLabel(ticket, dt) {
     if (ticket.labelProgress < 0) return;
+    const before = ticket.labelProgress;
     ticket.labelProgress = Math.min(1, ticket.labelProgress + dt / LABEL_SLAP_SECONDS);
     const t = ticket.labelProgress;
+    if (before < 0.6 && t >= 0.6) ticket.squash = 1;   // l'étiquette touche le cube
     const landed = easeOutBack(t);
     ticket.label.position.z = ticketProto.size.z / 2 + 0.012 + (1 - landed) * 1.4;
     ticket.label.scale.setScalar(1 + (1 - landed) * 0.9);
@@ -423,7 +434,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     const tube = new THREE.Mesh(new THREE.BufferGeometry(), material);
     const pulse = new THREE.Mesh(pulseGeometry, new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }));
     scene.add(tube, pulse);
-    return { tube, pulse, material, block, progress: complete ? 1 : 0, from: new THREE.Vector3(Infinity), curve: null, phase: Math.random() };
+    return { tube, pulse, material, block, progress: complete ? 1 : 0, done: complete, from: new THREE.Vector3(Infinity), curve: null, phase: Math.random() };
   }
 
   function disposeThread(thread) {
@@ -463,6 +474,12 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
       thread.tube.geometry.setDrawRange(0, Math.floor((index.count / 48) * Math.round(48 * thread.progress)));
       // Une fois le fil tendu, une impulsion le parcourt du ticket vers le deploy.
       const done = thread.progress >= 1;
+      if (done && !thread.done) {
+        thread.done = true;
+        thread.block.ping = 1;
+        emit('link', ticket);
+      }
+      if (!done) growing += 1;
       thread.pulse.visible = done;
       if (done) thread.pulse.position.copy(thread.curve.getPoint((time * 0.45 + thread.phase) % 1));
       if (done) thread.block.linked = true;
@@ -501,6 +518,8 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
 
   const clock = new THREE.Clock();
   let time = 0;
+  let growing = 0;      // fils en train de se tendre, recompté à chaque image
+  let busy = false;
 
   function tick() {
     const dt = Math.min(clock.getDelta(), 0.05);
@@ -514,6 +533,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     }
 
     let moving = 0;
+    growing = 0;
     let scanBoost = 0;
     for (const block of deployBlocks.values()) block.linked = false;
     for (const [id, ticket] of tickets) {
@@ -525,7 +545,9 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
         settle(ticket, dt);
       }
       ticket.scale += (ticket.scaleTarget - ticket.scale) * damp(9, dt);
-      ticket.mesh.scale.setScalar(Math.max(ticket.scale, 1e-3));
+      ticket.squash *= 1 - damp(9, dt);
+      const size = Math.max(ticket.scale, 1e-3);
+      ticket.mesh.scale.set(size * (1 + 0.1 * ticket.squash), size * (1 + 0.1 * ticket.squash), size * (1 - 0.22 * ticket.squash));
       if (ticket.scale < 0.02 && ticket.respawn) {
         clearTriage(ticket);
         ticket.respawn = false;
@@ -549,6 +571,8 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
 
     for (const block of deployBlocks.values()) {
       block.glow += ((block.linked ? 1 : 0) - block.glow) * damp(4, dt);
+      block.ping *= 1 - damp(5, dt);
+      block.mesh.scale.setScalar(1 + 0.07 * block.ping);
       block.material.emissiveIntensity = 0.3 + block.glow * 0.9;
       block.labelMaterial.color.setScalar(0.55 + block.glow * 0.45);
     }
@@ -558,6 +582,11 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     beamUniforms.uBoost.value += (Math.max(0, scanBoost) - beamUniforms.uBoost.value) * damp(10, dt);
     scanLight.intensity = 1.5 + beamUniforms.uBoost.value * 5;
     arm.rotation.y += ((armOpen ? sideYaw : 0) - arm.rotation.y) * damp(7, dt);
+
+    const nowBusy = gantryBusy || scanQueue.length > 0 || moving > 0 || growing > 0
+      || [...tickets.values()].some((ticket) => ticket.respawn || ticket.scale < 0.98);
+    if (nowBusy !== busy) emit(nowBusy ? 'busy' : 'settled');
+    busy = nowBusy;
 
     frameCamera(time);
     composer.render();
@@ -620,7 +649,7 @@ function fitText(ctx, text, maxWidth, size, weight = 700) {
 }
 
 // Étiquette plaquée sur le cube : sévérité en grand, identifiant, premier label.
-function makeTicketTexture(vm) {
+function makeTicketTexture(vm, text) {
   const color = colorFor(vm);
   return canvasTexture(256, 256, (ctx, w, h) => {
     ctx.fillStyle = 'rgba(6, 8, 13, 0.9)';
@@ -633,8 +662,8 @@ function makeTicketTexture(vm) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = color;
-    fitText(ctx, stickerText(vm), w - 50, 118, 800);
-    ctx.fillText(stickerText(vm), w / 2, 96);
+    fitText(ctx, text, w - 50, 118, 800);
+    ctx.fillText(text, w / 2, 96);
     ctx.fillStyle = '#f2f5fa';
     fitText(ctx, vm.id, w - 36, 40);
     ctx.fillText(vm.id, w / 2, 178);
