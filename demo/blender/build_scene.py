@@ -21,7 +21,7 @@ import sys
 
 import bmesh
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 SCENE = "TriageCenter"
 P = "TC_"
@@ -95,6 +95,17 @@ def box(scene, name, size, loc, mat, rot_z=0.0, bevel=0.0, origin=(0, 0, 0)):
     return add_object(scene, name, mesh, mat, loc, rot_z)
 
 
+def roller(scene, name, radius, length, loc, mat, rot_z=0.0):
+    """Rouleau couché en travers du tapis (axe local Y)."""
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=28, radius1=radius, radius2=radius, depth=length)
+    bmesh.ops.rotate(bm, verts=bm.verts, cent=(0, 0, 0), matrix=Matrix.Rotation(math.pi / 2, 3, "X"))
+    mesh = bpy.data.meshes.new(P + name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return add_object(scene, name, mesh, mat, loc, rot_z)
+
+
 def plane(scene, name, size, loc, mat, rot_z=0.0, vertical=False):
     """Plan avec UV : u le long de la longueur (0..1), v en travers."""
     hx, hy = size[0] / 2, size[1] / 2
@@ -151,6 +162,12 @@ def build():
     plane(scene, "belt_main_surface", (L, 1.44), (0, 0, BELT_TOP + 0.002), m["belt"])
     for i, x in enumerate((-8, -4, 0, 4, 8)):
         box(scene, f"belt_main_leg_{i}", (0.14, 1.5, 0.37), (x, 0, 0.185), m["frame"])
+    # Rouleaux d'extrémité, et rouleaux porteurs visibles sous le tapis
+    for name, x in (("in", -BELT_HALF), ("out", BELT_HALF)):
+        roller(scene, f"belt_main_roller_{name}", 0.12, 1.56, (x, 0, BELT_TOP - 0.115), m["frame"])
+        roller(scene, f"belt_main_roller_{name}_glow", 0.125, 0.04, (x, -0.8, BELT_TOP - 0.115), m["glow"])
+    for i in range(16):
+        roller(scene, f"belt_main_idler_{i}", 0.05, 1.5, (-7.5 + i, 0, BELT_TOP - 0.3), m["frame"])
     # Rails : celui de devant s'interrompt à l'embranchement de la voie latérale
     rails = [("back", -BELT_HALF, BELT_HALF, 0.8),
              ("front_in", -BELT_HALF, 1.1, -0.8), ("front_out", 4.0, BELT_HALF, -0.8)]
@@ -173,6 +190,8 @@ def build():
             side_point(mid, BELT_TOP + 0.06, off), m["frame"], rot_z=SIDE_ANGLE)
         box(scene, f"rail_{name}_glow", (length, 0.025, 0.025),
             side_point(mid, BELT_TOP + 0.13, off), m["amber"], rot_z=SIDE_ANGLE)
+
+    roller(scene, "belt_side_roller", 0.12, 1.56, side_point(6.6, BELT_TOP - 0.125), m["frame"], rot_z=SIDE_ANGLE)
 
     # Aiguillage : bras articulé sur le rail arrière, pivot à son extrémité.
     # Rotation Z = 0 : rangé le long du rail ; SIDE_ANGLE : en travers du tapis.
