@@ -5,13 +5,22 @@
 //   scene.dispose();
 //
 // `model` ne contient que ce que la scène montre ; c'est l'appelant qui interprète les données :
-//   tickets : [{ id, kind: 'incident' | 'other', severity, triaged, labels, deploys: [clé] }]
-//             dans l'ordre de la file (le plus ancien en tête)
+//   tickets : [{ id, kind: 'incident' | 'other', severity, triaged, hold, labels, runbook,
+//                deploys: [{ key, note }], ruledOut: [{ key, note }] }]
+//             dans l'ordre de la file (le plus ancien en tête). `deploys` sont les déploiements
+//             suspectés, `ruledOut` ceux que l'agent a examinés puis écartés, `hold` un ticket
+//             qui attend une validation humaine.
 //   deploys : [{ key, service, version, deployedAt }] dans l'ordre d'affichage
-//   otherLabel : texte de l'étiquette des tickets hors incident (dépend de la langue)
+//   runbooks : [{ key, label }]
+//   pairs : [[idA, idB]] tickets de même cause
+//   agent : { active, watching }
+//   text : { other, sameCause, awaiting } libellés qui dépendent de la langue
+//
+//   scene.inspect({ code, path })   // l'agent lit ou écrit ce fichier : il s'y rend
 //
 // `onEvent({ type, ticket })` signale les moments de l'animation, pour les sons par exemple :
-// scan, label, divert, link, et busy / settled quand la scène se met en mouvement ou au repos.
+// scan, label, divert, link, reject, inspect, approve, et busy / settled quand la scène se met
+// en mouvement ou au repos. `{ type: 'select', target }` signale un clic sur un cube ou un deploy.
 //
 // Le décor (assets/triage-center.glb, généré par demo/blender/build_scene.py) fournit les pièces
 // et les repères `TC_anchor_*` ; tout ce qui dépend des données (cubes, étiquettes, blocs deploy,
@@ -32,13 +41,16 @@ const colorFor = (ticket) =>
 
 const BACKGROUND = 0x04060b;
 const CYAN = 0x38c8ff;          // couleur du portique au repos
-const AMBER = 0xff9a2a;         // couleur de la voie latérale
+const AMBER = 0xff9a2a;         // couleur de la voie latérale et de l'attente de validation
+const GOLD = 0xffd35a;          // lien entre deux tickets de même cause
+const GREY = 0x8fa0b8;          // piste écartée
 const SLOT_SPACING = 0.95;      // écart entre deux cubes à l'arrêt
 // Vitesses de croisière (unités/s). Le cube passe de l'une à l'autre en douceur.
 const SPEED = { approach: 3.2, scan: 1.15, exit: 3.0, cruise: 4.4 };
 const THREAD_GROW_SECONDS = 0.8;
 const LABEL_SLAP_SECONDS = 0.34;
 const DROP_HEIGHT = 2.4;        // hauteur d'où un nouveau cube tombe sur le tapis
+const LEAD_SECONDS = 1.9;       // durée d'une piste écartée : le fil part, bute, se rétracte
 const MAX_SPARKS = 420;
 const FONT = '"SF Mono", "JetBrains Mono", Menlo, Consolas, monospace';
 
@@ -94,7 +106,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     return node;
   };
   const anchor = Object.fromEntries(
-    ['spawn', 'queue_tail', 'queue_head', 'scan', 'label', 'divert', 'main_a', 'main_b', 'side_a', 'side_b', 'deploy_a', 'deploy_b']
+    ['spawn', 'queue_tail', 'queue_head', 'scan', 'label', 'divert', 'main_a', 'main_b', 'side_a', 'side_b', 'deploy_a', 'deploy_b', 'runbook_a', 'runbook_b', 'agent_home']
       .map((name) => [name, part(`anchor_${name}`).getWorldPosition(new THREE.Vector3())]),
   );
 
@@ -106,6 +118,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
   };
   const ticketProto = takePrototype('proto_ticket');
   const deployProto = takePrototype('proto_deploy');
+  const runbookProto = takePrototype('proto_runbook');
   const cubeHalf = ticketProto.size.y / 2;
   const beltY = anchor.scan.y;
   const onBelt = (p) => new THREE.Vector3(p.x, p.y + cubeHalf, p.z);
@@ -320,6 +333,30 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     scene.add(dust);
   }
 
+  // L'agent : un cœur lumineux, deux anneaux, un halo, et un faisceau de lecture.
+  const agent = {
+    group: new THREE.Group(), velocity: new THREE.Vector3(), rayTo: new THREE.Vector3(),
+    queue: [], current: null, dwell: 0, level: 0.25, energy: 0, rayOpacity: 0,
+    active: false, watching: false, sweep: false,
+  };
+  {
+    const core = new THREE.Mesh(new THREE.SphereGeometry(0.12, 20, 14), new THREE.MeshBasicMaterial({ color: 0xd6f5ff, toneMapped: false }));
+    const ringMaterial = new THREE.MeshBasicMaterial({ color: CYAN, toneMapped: false });
+    agent.ring = new THREE.Mesh(new THREE.TorusGeometry(0.25, 0.012, 8, 48), ringMaterial);
+    agent.ring2 = new THREE.Mesh(new THREE.TorusGeometry(0.31, 0.008, 8, 48), ringMaterial);
+    agent.halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: softDot, color: CYAN, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false, fog: false }));
+    agent.halo.scale.setScalar(1.2);
+    agent.light = new THREE.PointLight(CYAN, 0, 5, 1.8);
+    agent.group.add(core, agent.ring, agent.ring2, agent.halo, agent.light);
+    agent.group.position.copy(anchor.agent_home);
+    agent.rayTo.copy(anchor.scan);
+    // Cône fin côté agent, plus large côté cible.
+    agent.ray = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.14, 0.012, 1, 12, 1, true).translate(0, 0.5, 0),
+      new THREE.MeshBasicMaterial({ color: CYAN, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false, side: THREE.DoubleSide }));
+    scene.add(agent.group, agent.ray);
+  }
+
   // ---------------------------------------------------------------- deploys
   const deployGroup = new THREE.Group();
   scene.add(deployGroup);
@@ -341,9 +378,11 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
       const label = new THREE.Mesh(new THREE.PlaneGeometry(deployProto.size.x * 0.92, deployProto.size.y * 0.88), labelMaterial);
       label.position.z = deployProto.size.z / 2 + 0.01;
       mesh.add(label);
+      mesh.userData.pick = { type: 'deploy', key: deploy.key };
       deployGroup.add(mesh);
       deployBlocks.set(deploy.key, {
-        mesh, material, labelMaterial, glow: 0, ping: { x: 0, v: 0 },
+        key: deploy.key, mesh, material, labelMaterial, glow: 0, scan: 0, ping: { x: 0, v: 0 },
+        top: mesh.position.clone().add(new THREE.Vector3(0, deployProto.size.y / 2, 0)),
         // Les fils arrivent sous le bloc, au milieu : deux tickets, un même point.
         port: mesh.position.clone().add(new THREE.Vector3(0, -deployProto.size.y / 2, deployProto.size.z / 2)),
       });
@@ -357,16 +396,119 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     block.mesh.children[0].geometry.dispose();
   }
 
+  // ---------------------------------------------------------------- runbooks
+  // Une tablette par runbook : elle s'allume quand l'agent la lit, et reste éclairée quand un
+  // ticket trié s'appuie dessus.
+  let runbooks = new Map();   // nom de fichier -> tablette
+  let runbookSignature = '';
+  function rebuildRunbooks(list) {
+    const signature = list.map((r) => r.key).join('|');
+    if (signature === runbookSignature) return;
+    runbookSignature = signature;
+    for (const tablet of runbooks.values()) disposeBlock(tablet);
+    runbooks = new Map();
+    list.forEach((runbook, i) => {
+      const t = list.length > 1 ? i / (list.length - 1) : 0.5;
+      const material = runbookProto.material.clone();
+      const mesh = new THREE.Mesh(runbookProto.geometry, material);
+      mesh.position.lerpVectors(anchor.runbook_a, anchor.runbook_b, t);
+      const labelMaterial = new THREE.MeshBasicMaterial({ map: makeRunbookTexture(runbook.label), transparent: true, toneMapped: false });
+      const label = new THREE.Mesh(new THREE.PlaneGeometry(runbookProto.size.x * 0.92, runbookProto.size.y * 0.88), labelMaterial);
+      label.position.z = runbookProto.size.z / 2 + 0.01;
+      mesh.add(label);
+      deployGroup.add(mesh);
+      runbooks.set(runbook.key, { mesh, material, labelMaterial, glow: 0, read: 0, used: false, ping: { x: 0, v: 0 } });
+    });
+  }
+
+  // ---------------------------------------------------------------- étiquettes flottantes
+  // Petit cartouche de texte qui fait toujours face à la caméra : le « pourquoi » d'un lien.
+  function makeTag(text, color, height = 0.24) {
+    const texture = makeTagTexture(text, `#${new THREE.Color(color).getHexString()}`);
+    const material = new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false, toneMapped: false, fog: false });
+    const sprite = new THREE.Sprite(material);
+    sprite.scale.set(height * (texture.image.width / texture.image.height), height, 1);
+    sprite.renderOrder = 5;
+    scene.add(sprite);
+    return sprite;
+  }
+  function disposeTag(tag) {
+    if (!tag) return;
+    scene.remove(tag);
+    tag.material.map.dispose();
+    tag.material.dispose();
+  }
+
+  // ---------------------------------------------------------------- liens lumineux
+  // Tube dont la lumière circule d'une extrémité à l'autre. Sert aux fils ticket → deploy, aux
+  // pistes écartées, et aux arcs entre deux tickets ou deux deploys.
+  const threadTime = { value: 0 };
+  const TUBE_SEGMENTS = 56;
+
+  function makeTube(color, radius = 0.024) {
+    const material = new THREE.ShaderMaterial({
+      uniforms: { uTime: threadTime, uColor: { value: new THREE.Color(color) }, uDim: { value: 1 } },
+      vertexShader: PLAIN_VERTEX,
+      fragmentShader: `
+        uniform float uTime; uniform vec3 uColor; uniform float uDim; varying vec2 vUv;
+        void main() {
+          float flow = fract(vUv.x * 7.0 - uTime * 1.5);
+          float dash = smoothstep(0.0, 0.1, flow) * smoothstep(0.5, 0.2, flow);
+          gl_FragColor = vec4(uColor * (0.7 + 2.6 * dash) * uDim, 1.0);
+        }`,
+    });
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), material);
+    scene.add(mesh);
+    return { mesh, material, radius, curve: null, from: new THREE.Vector3(Infinity), to: new THREE.Vector3(Infinity) };
+  }
+
+  // Redessine le tube quand une de ses extrémités a bougé. `bend(from, to)` donne le point de contrôle.
+  function shapeTube(tube, from, to, bend) {
+    if (from.distanceToSquared(tube.from) < 1e-6 && to.distanceToSquared(tube.to) < 1e-6) return;
+    tube.from.copy(from);
+    tube.to.copy(to);
+    tube.curve = new THREE.QuadraticBezierCurve3(from.clone(), bend(from, to), to.clone());
+    tube.mesh.geometry.dispose();
+    tube.mesh.geometry = new THREE.TubeGeometry(tube.curve, TUBE_SEGMENTS, tube.radius, 6, false);
+  }
+
+  // Ne montre que la portion [start, end] du tube (0..1 le long de sa longueur).
+  function revealTube(tube, start, end) {
+    const perSegment = tube.mesh.geometry.index.count / TUBE_SEGMENTS;
+    const first = Math.round(TUBE_SEGMENTS * start);
+    tube.mesh.geometry.setDrawRange(perSegment * first, perSegment * Math.max(0, Math.round(TUBE_SEGMENTS * end) - first));
+  }
+
+  function disposeTube(tube) {
+    scene.remove(tube.mesh);
+    tube.mesh.geometry.dispose();
+    tube.material.dispose();
+  }
+
+  const arcOver = (lift) => (from, to) => {
+    const mid = from.clone().lerp(to, 0.5);
+    mid.y = Math.max(from.y, to.y) + lift;
+    return mid;
+  };
+  // Un fil vers un deploy monte sans dépasser le bloc : il arrive par-dessous et ne masque pas son libellé.
+  const underBlock = (from, to) => {
+    const mid = from.clone().lerp(to, 0.5);
+    mid.y = to.y - 0.25;
+    return mid;
+  };
+
   // ---------------------------------------------------------------- tickets
   const tickets = new Map();
   const scanQueue = [];           // tickets triés qui attendent leur passage sous le portique
   let gantryBusy = false;
   let parkSequence = 0;
   let firstUpdate = true;
-  let otherLabel = 'HORS';
+  let text = { other: 'HORS', sameCause: 'même cause', awaiting: 'VALIDATION HUMAINE' };
+  let pairs = [];
   let time = 0;
   const labelGeometry = new THREE.PlaneGeometry(ticketProto.size.x * 0.86, ticketProto.size.y * 0.86);
   const haloGeometry = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+  const cageGeometry = new THREE.EdgesGeometry(new THREE.BoxGeometry(ticketProto.size.x * 1.22, ticketProto.size.y * 1.22, ticketProto.size.z * 1.22));
 
   function createTicket(vm) {
     // Matériau du cube : gris à gauche du faisceau, émissif à droite. La frontière suit
@@ -374,18 +516,23 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     const material = ticketProto.material.clone();
     material.emissive = new THREE.Color(0x000000);
     material.emissiveIntensity = 1.1;
+    const inspect = { value: 0 };    // 0..1 : l'agent est en train de lire ce ticket
     material.onBeforeCompile = (shader) => {
       shader.uniforms.uScanX = scanUniform;
+      shader.uniforms.uInspect = inspect;
+      shader.uniforms.uInspectTime = threadTime;
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying float vWorldX;')
-        .replace('#include <project_vertex>', '#include <project_vertex>\nvWorldX = (modelMatrix * vec4(transformed, 1.0)).x;');
+        .replace('#include <common>', '#include <common>\nvarying vec3 vWorld;')
+        .replace('#include <project_vertex>', '#include <project_vertex>\nvWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;');
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying float vWorldX;\nuniform float uScanX;')
+        .replace('#include <common>', '#include <common>\nvarying vec3 vWorld;\nuniform float uScanX;\nuniform float uInspect;\nuniform float uInspectTime;')
         .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-          float lit = smoothstep(uScanX - 0.015, uScanX + 0.015, vWorldX);
-          float scanEdge = 1.0 - smoothstep(0.0, 0.09, abs(vWorldX - uScanX));
+          float lit = smoothstep(uScanX - 0.015, uScanX + 0.015, vWorld.x);
+          float scanEdge = 1.0 - smoothstep(0.0, 0.09, abs(vWorld.x - uScanX));
+          float readLine = 1.0 - smoothstep(0.0, 0.1, abs(fract(vWorld.y * 2.2 - uInspectTime * 1.6) - 0.5));
           diffuseColor.rgb = mix(diffuseColor.rgb, emissive * 0.25, lit);
-          totalEmissiveRadiance = totalEmissiveRadiance * lit + vec3(0.7, 0.93, 1.0) * scanEdge * 2.2;`);
+          totalEmissiveRadiance = totalEmissiveRadiance * lit + vec3(0.7, 0.93, 1.0) * scanEdge * 2.2
+            + vec3(0.25, 0.75, 1.0) * uInspect * (0.18 + 1.4 * readLine);`);
     };
     material.customProgramCacheKey = () => 'triage-ticket';
 
@@ -397,9 +544,21 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     // Halo posé sur le tapis sous le cube allumé ; il s'étire en traînée quand le cube file.
     const haloMaterial = new THREE.MeshBasicMaterial({ map: softDot, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false });
     const halo = new THREE.Mesh(haloGeometry, haloMaterial);
+    // Cage ambre autour d'un cube qui attend une validation humaine.
+    const cageMaterial = new THREE.LineBasicMaterial({ color: AMBER, transparent: true, opacity: 0, toneMapped: false });
+    const cage = new THREE.LineSegments(cageGeometry, cageMaterial);
+    cage.visible = false;
+    mesh.add(cage);
+    mesh.userData.pick = { type: 'ticket', key: vm.id };
     scene.add(mesh, halo);
     return {
-      vm, mesh, material, label, labelMaterial, halo, haloMaterial,
+      vm, mesh, material, label, labelMaterial, halo, haloMaterial, inspect, cage, cageMaterial,
+      held: 0,                  // 0..1 : cage d'attente visible
+      release: 0,               // 1 → 0 : la cage s'ouvre après la validation
+      holdTag: null,
+      leads: [],                // pistes écartées en cours d'animation
+      investigated: false,      // les pistes écartées ne sont jouées qu'une fois
+      threadsAt: 0,             // les fils confirmés partent après les pistes écartées
       color: new THREE.Color(),
       zone: 'queue',            // queue | main | side
       route: null,              // trajet en cours (passage sous le portique)
@@ -428,7 +587,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     ticket.material.emissive.copy(ticket.color);
     ticket.haloMaterial.color.copy(ticket.color);
     ticket.labelMaterial.map?.dispose();
-    ticket.labelMaterial.map = makeTicketTexture(ticket.vm, ticket.vm.kind === 'incident' ? ticket.vm.severity ?? '?' : otherLabel);
+    ticket.labelMaterial.map = makeTicketTexture(ticket.vm, ticket.vm.kind === 'incident' ? ticket.vm.severity ?? '?' : text.other);
     ticket.labelMaterial.needsUpdate = true;
   }
 
@@ -443,6 +602,13 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     ticket.labelMaterial.opacity = 0;
     for (const thread of ticket.threads.values()) disposeThread(thread);
     ticket.threads.clear();
+    for (const lead of ticket.leads) disposeLead(lead);
+    ticket.leads = [];
+    ticket.investigated = false;
+    ticket.held = 0;
+    ticket.release = 0;
+    disposeTag(ticket.holdTag);
+    ticket.holdTag = null;
   }
 
   function park(ticket, zone) {
@@ -464,8 +630,17 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
 
   function update(model) {
     rebuildDeploys(model.deploys);
-    const relabel = Boolean(model.otherLabel) && model.otherLabel !== otherLabel;
-    if (relabel) otherLabel = model.otherLabel;
+    rebuildRunbooks(model.runbooks ?? []);
+    pairs = model.pairs ?? [];
+    agent.active = Boolean(model.agent?.active);
+    agent.watching = Boolean(model.agent?.watching);
+    const relabel = Boolean(model.text) && JSON.stringify(model.text) !== JSON.stringify(text);
+    if (relabel) {
+      text = model.text;
+      // Les cartouches déjà affichés sont refaits dans la nouvelle langue.
+      for (const link of pairLinks.values()) { disposeTag(link.tag); link.tag = null; }
+      for (const ticket of tickets.values()) { disposeTag(ticket.holdTag); ticket.holdTag = null; }
+    }
 
     const seen = new Set();
     // Au chargement, les tickets déjà triés sont posés directement, les plus sévères au bout.
@@ -485,6 +660,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
             park(ticket, wanted);
             applyTriage(ticket);
             showLabel(ticket, false);
+            ticket.investigated = true;       // déjà trié au chargement : pas de rejeu de l'enquête
           }
           ticket.placed = false;          // positionné à sa place dès le prochain calcul des emplacements
         } else {
@@ -509,6 +685,12 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
         ticket.showAt = arrivals++ * 0.16;      // les retours s'échelonnent au lieu de tomber en bloc
       } else {
         if (wanted !== ticket.zone && !ticket.route) park(ticket, wanted);
+        if (previous.hold && !vm.hold && ticket.held > 0.5) {
+          // Validation humaine : la cage s'ouvre.
+          ticket.release = 1;
+          burst(ticket.mesh.position, new THREE.Color(0x3dff8a), 30, { speed: 2.4, lift: 3 });
+          emit('approve', ticket);
+        }
         if (relabel || previous.severity !== vm.severity || previous.kind !== vm.kind || previous.labels.join() !== vm.labels.join()) {
           applyTriage(ticket);
         }
@@ -706,6 +888,25 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     ticket.mesh.rotation.z = ticket.tilt;
     position.y -= cubeHalf * 0.2 * ticket.thud * size;      // écrasé, il reste posé sur le tapis
 
+    // Cage d'attente : elle apparaît une fois le cube rangé, et s'ouvre en vert à la validation.
+    const waiting = ticket.vm.hold && ticket.zone !== 'queue' && !ticket.route && ticket.labelProgress >= 1;
+    ticket.held += ((waiting ? 1 : 0) - ticket.held) * damp(5, dt);
+    ticket.release = Math.max(0, ticket.release - dt / 0.7);
+    const opening = ticket.release > 0;
+    ticket.cage.visible = ticket.held > 0.02 || opening;
+    if (ticket.cage.visible) {
+      ticket.cageMaterial.color.set(opening ? 0x3dff8a : AMBER);
+      ticket.cageMaterial.opacity = opening ? ticket.release : ticket.held * (0.65 + 0.35 * Math.sin(time * 4));
+      ticket.cage.scale.setScalar(opening ? 1 + (1 - ticket.release) * 0.9 : 1 + 0.03 * Math.sin(time * 4));
+    }
+    if (waiting && !ticket.holdTag) ticket.holdTag = makeTag(text.awaiting, AMBER, 0.26);
+    if (!waiting && ticket.holdTag) {
+      disposeTag(ticket.holdTag);
+      ticket.holdTag = null;
+    }
+    ticket.holdTag?.position.set(position.x, position.y + cubeHalf + 0.4, position.z);
+    ticket.inspect.value *= 1 - damp(1.6, dt);
+
     // Un cube allumé respire ; un P0 pulse comme une alarme.
     const alarm = ticket.vm.kind === 'incident' && ticket.vm.severity === 'P0';
     ticket.material.emissiveIntensity = 1.1 + (alarm ? 0.4 * Math.sin(time * 6.5) : 0.1 * Math.sin(time * 2 + ticket.phase));
@@ -728,84 +929,292 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     scene.remove(ticket.mesh, ticket.halo);
     ticket.material.dispose();
     ticket.haloMaterial.dispose();
+    ticket.cageMaterial.dispose();
     ticket.labelMaterial.map?.dispose();
     ticket.labelMaterial.dispose();
   }
 
   // ---------------------------------------------------------------- fils vers les deploys
-  // Le fil est un tube dont la lumière circule du ticket vers le deploy.
-  const threadTime = { value: 0 };
-  const THREAD_SEGMENTS = 56;
+  const greyColor = new THREE.Color(GREY);
+  const UP = new THREE.Vector3(0, 1, 0);
+  const topOf = (ticket) => ticket.mesh.position.clone().add(new THREE.Vector3(0, cubeHalf, 0));
 
-  function createThread(ticket, block, complete) {
-    const material = new THREE.ShaderMaterial({
-      uniforms: { uTime: threadTime, uColor: { value: ticket.color.clone() } },
-      vertexShader: PLAIN_VERTEX,
-      fragmentShader: `
-        uniform float uTime; uniform vec3 uColor; varying vec2 vUv;
-        void main() {
-          float flow = fract(vUv.x * 7.0 - uTime * 1.5);
-          float dash = smoothstep(0.0, 0.1, flow) * smoothstep(0.5, 0.2, flow);
-          gl_FragColor = vec4(uColor * (0.7 + 2.6 * dash), 1.0);
-        }`,
-    });
-    const tube = new THREE.Mesh(new THREE.BufferGeometry(), material);
-    scene.add(tube);
-    return { tube, material, block, progress: complete ? 1 : 0, done: complete, from: new THREE.Vector3(Infinity), curve: null };
+  function createThread(ticket, block, complete, note) {
+    return { tube: makeTube(ticket.color), block, note, tag: null, progress: complete ? 1 : 0, done: complete, doneAt: complete ? -100 : 0 };
   }
-
   function disposeThread(thread) {
-    scene.remove(thread.tube);
-    thread.tube.geometry.dispose();
-    thread.material.dispose();
+    disposeTube(thread.tube);
+    disposeTag(thread.tag);
   }
 
+  // Piste écartée : un fil gris part vers le deploy, bute dessus, puis se rétracte.
+  function createLead(block, note, delay) {
+    return { tube: makeTube(GREY, 0.018), block, note, tag: null, age: -delay, rejected: false };
+  }
+  function disposeLead(lead) {
+    disposeTube(lead.tube);
+    disposeTag(lead.tag);
+  }
+
+  function updateLeads(ticket, from, dt) {
+    for (let i = ticket.leads.length - 1; i >= 0; i--) {
+      const lead = ticket.leads[i];
+      lead.age += dt;
+      const t = lead.age / LEAD_SECONDS;
+      if (t >= 1) {
+        disposeLead(lead);
+        ticket.leads.splice(i, 1);
+        continue;
+      }
+      shapeTube(lead.tube, from, lead.block.port, underBlock);
+      const reach = THREE.MathUtils.clamp(t / 0.36, 0, 1);             // aller
+      const back = THREE.MathUtils.clamp((t - 0.7) / 0.3, 0, 1);       // retour
+      revealTube(lead.tube, 0, (1 - (1 - reach) ** 2) * (1 - back * back));
+      lead.tube.material.uniforms.uDim.value = lead.rejected ? 0.5 : 1;
+      if (reach >= 1 && !lead.rejected) {
+        lead.rejected = true;
+        lead.block.ping.v = -2.4;                                      // le bloc encaisse, sans s'allumer
+        burst(lead.block.port, greyColor, 12, { speed: 1.2, lift: 0.8, seconds: 0.5 });
+        if (lead.note) lead.tag = makeTag(`✕ ${lead.note}`, GREY, 0.3);
+        emit('reject', ticket);
+      }
+      if (lead.tag) {
+        lead.tag.position.copy(lead.block.port).add(new THREE.Vector3(0, -0.34, 0.1));
+        lead.tag.material.opacity = 1 - back;
+      }
+    }
+    return ticket.leads.length;
+  }
+
+  // Renvoie le nombre de liens encore en mouvement pour ce ticket.
   function updateThreads(ticket, dt) {
     const parked = ticket.zone !== 'queue' && !ticket.route && !ticket.respawn && !ticket.removing && !ticket.hidden;
-    const wanted = parked ? ticket.vm.deploys.filter((key) => deployBlocks.has(key)) : [];
+    const from = topOf(ticket);
+    // Arrivé à sa place, le ticket rejoue l'enquête : d'abord les pistes écartées, puis les liens retenus.
+    if (parked && !ticket.investigated) {
+      ticket.investigated = true;
+      const discarded = (ticket.vm.ruledOut ?? []).filter((d) => deployBlocks.has(d.key));
+      ticket.leads = discarded.map((d, i) => createLead(deployBlocks.get(d.key), d.note, i * 0.55));
+      ticket.threadsAt = time + (discarded.length ? (discarded.length - 1) * 0.55 + LEAD_SECONDS * 0.8 : 0);
+    }
+    if (!parked && ticket.leads.length) {
+      for (const lead of ticket.leads) disposeLead(lead);
+      ticket.leads = [];
+    }
+    let active = updateLeads(ticket, from, dt);
+
+    const wanted = parked ? (ticket.vm.deploys ?? []).filter((d) => deployBlocks.has(d.key)) : [];
     for (const [key, thread] of ticket.threads) {
-      if (!wanted.includes(key) || thread.block !== deployBlocks.get(key)) {
+      if (!wanted.some((d) => d.key === key) || thread.block !== deployBlocks.get(key)) {
         disposeThread(thread);
         ticket.threads.delete(key);
       }
     }
-    for (const key of wanted) {
-      if (!ticket.threads.has(key)) ticket.threads.set(key, createThread(ticket, deployBlocks.get(key), ticket.instant));
+    for (const d of wanted) {
+      if (!ticket.threads.has(d.key)) ticket.threads.set(d.key, createThread(ticket, deployBlocks.get(d.key), ticket.instant, d.note));
     }
-    const from = ticket.mesh.position.clone().add(new THREE.Vector3(0, cubeHalf, 0));
-    let growing = 0;
     for (const thread of ticket.threads.values()) {
-      thread.material.uniforms.uColor.value.copy(ticket.color);
-      if (from.distanceToSquared(thread.from) > 1e-6) {
-        thread.from.copy(from);
-        const to = thread.block.port;
-        // Le fil monte sans dépasser le bloc : il arrive par-dessous et ne masque pas son libellé.
-        const mid = from.clone().lerp(to, 0.5);
-        mid.y = to.y - 0.25;
-        thread.curve = new THREE.QuadraticBezierCurve3(from.clone(), mid, to);
-        thread.tube.geometry.dispose();
-        thread.tube.geometry = new THREE.TubeGeometry(thread.curve, THREAD_SEGMENTS, 0.024, 6, false);
-      }
-      thread.progress = Math.min(1, thread.progress + dt / THREAD_GROW_SECONDS);
+      thread.tube.material.uniforms.uColor.value.copy(ticket.color);
+      shapeTube(thread.tube, from, thread.block.port, underBlock);
+      if (time >= ticket.threadsAt) thread.progress = Math.min(1, thread.progress + dt / THREAD_GROW_SECONDS);
       const eased = 1 - (1 - thread.progress) ** 2;
-      const index = thread.tube.geometry.index;
-      thread.tube.geometry.setDrawRange(0, (index.count / THREAD_SEGMENTS) * Math.round(THREAD_SEGMENTS * eased));
+      revealTube(thread.tube, 0, eased);
       if (thread.progress >= 1) {
         if (!thread.done) {
           // Le fil touche le deploy : le bloc sursaute et crache quelques étincelles.
           thread.done = true;
+          thread.doneAt = time;
           thread.block.ping.v = 3.2;
           burst(thread.block.port, ticket.color, 18, { speed: 1.6, lift: 1.4, seconds: 0.8 });
           emit('link', ticket);
         }
         thread.block.linked = true;
+        // Le « pourquoi » du lien, posé sur le fil : bien visible d'abord, puis en retrait.
+        if (thread.note && !thread.tag) thread.tag = makeTag(thread.note, ticket.color, 0.3);
+        if (thread.tag) {
+          // Décalé d'un ticket à l'autre, pour que deux fils voisins ne superposent pas leurs cartouches.
+          thread.tag.position.copy(thread.tube.curve.getPoint(0.42 + (ticket.parkOrder % 3) * 0.14));
+          thread.tag.material.opacity += ((time - thread.doneAt < 7 ? 1 : 0.45) - thread.tag.material.opacity) * damp(2, dt);
+        }
       } else {
-        growing += 1;
-        spark(thread.curve.getPoint(eased), ticket.color, 0.5, 0.6, 0.3);   // la pointe du fil scintille
+        active += 1;
+        if (thread.progress > 0) spark(thread.tube.curve.getPoint(eased), ticket.color, 0.5, 0.6, 0.3);   // la pointe du fil scintille
       }
     }
-    return growing;
+    return active;
   }
+
+  // ---------------------------------------------------------------- arcs
+  // Deux tickets de même cause sont reliés par un arc doré ; quand un ticket met en cause deux
+  // deploys, un arc les relie aussi : c'est la chaîne qui mène de l'un à l'autre.
+  const pairLinks = new Map();
+  const chainLinks = new Map();
+  let instantUntil = 0;     // au chargement, ce qui est déjà établi s'affiche sans animation
+  const concluded = (ticket) => ticket && ticket.zone !== 'queue' && !ticket.route && !ticket.hidden && !ticket.respawn
+    && !ticket.removing && ticket.investigated && ticket.leads.length === 0 && time >= ticket.threadsAt;
+
+  function growArc(links, key, color, from, to, lift, dt) {
+    let link = links.get(key);
+    if (!link) {
+      link = { tube: makeTube(color, 0.02), progress: time < instantUntil ? 1 : 0, tag: null };
+      links.set(key, link);
+    }
+    link.tube.material.uniforms.uColor.value.set(color);
+    shapeTube(link.tube, from, to, arcOver(lift));
+    link.progress = Math.min(1, link.progress + dt / 0.7);
+    revealTube(link.tube, 0, 1 - (1 - link.progress) ** 2);
+    return link;
+  }
+
+  function prune(links, wanted) {
+    for (const [key, link] of links) {
+      if (wanted.has(key)) continue;
+      disposeTube(link.tube);
+      disposeTag(link.tag);
+      links.delete(key);
+    }
+  }
+
+  function updateArcs(dt) {
+    let active = 0;
+    const wantedPairs = new Set();
+    for (const [a, b] of pairs) {
+      const first = tickets.get(a);
+      const second = tickets.get(b);
+      if (!concluded(first) || !concluded(second)) continue;
+      const key = `${a}|${b}`;
+      wantedPairs.add(key);
+      const link = growArc(pairLinks, key, GOLD, topOf(first), topOf(second), 1.15, dt);
+      if (link.progress < 1) active += 1;
+      else link.tag ??= makeTag(text.sameCause, GOLD, 0.3);
+      link.tag?.position.copy(link.tube.curve.getPoint(0.5)).add(new THREE.Vector3(0, 0.26, 0));
+    }
+    prune(pairLinks, wantedPairs);
+
+    const wantedChains = new Set();
+    for (const ticket of tickets.values()) {
+      if (!concluded(ticket)) continue;
+      const blocks = [...ticket.threads.values()].filter((thread) => thread.done).map((thread) => thread.block)
+        .sort((x, y) => x.mesh.position.x - y.mesh.position.x);
+      for (let i = 0; i + 1 < blocks.length; i++) {
+        const key = `${ticket.vm.id}|${blocks[i].key}|${blocks[i + 1].key}`;
+        wantedChains.add(key);
+        if (growArc(chainLinks, key, ticket.color, blocks[i].top, blocks[i + 1].top, 0.5, dt).progress < 1) active += 1;
+      }
+    }
+    prune(chainLinks, wantedChains);
+    return active;
+  }
+
+  // ---------------------------------------------------------------- l'agent
+  // Une sphère lumineuse figure l'agent. Elle se tient au-dessus du portique, vole jusqu'à ce
+  // qu'il lit (un ticket, le journal des deploys, un runbook), puis revient au portique quand il
+  // écrit son verdict. En veille, elle patrouille au-dessus de la file d'attente.
+  function visit(point, look, onArrive, dwell = 0.5) {
+    if (agent.queue.length < 16) agent.queue.push({ point, look, onArrive, dwell, arrived: false });
+  }
+  const hover = (object, up, front) => () => object.position.clone().add(new THREE.Vector3(0, up, front));
+
+  function inspect({ code, path = '' }) {
+    const ticketId = path.match(/issues\/(PROD-\d+)\.json/)?.[1];
+    const runbookKey = path.match(/runbooks\/([\w.-]+\.md)/)?.[1];
+    const read = (ticket) => visit(hover(ticket.mesh, 1.25, 0.55), () => ticket.mesh.position, () => {
+      ticket.inspect.value = 1;
+      emit('inspect', ticket);
+    });
+    if (ticketId && code === 'write') {
+      // Il retourne au portique : c'est là que son verdict tombe.
+      visit(() => anchor.agent_home.clone(), () => anchor.scan, () => { agent.energy = 1.5; }, 0.3);
+    } else if (ticketId) {
+      const ticket = tickets.get(ticketId);
+      if (ticket && !ticket.hidden) read(ticket);
+    } else if (path.includes('issues')) {
+      for (const ticket of [...tickets.values()].filter((t) => !t.hidden).slice(0, 8)) read(ticket);
+    } else if (path.includes('deploys')) {
+      // Il longe le mur des deploys d'un bout à l'autre ; chaque bloc s'éclaire à son passage.
+      const blocks = [...deployBlocks.values()];
+      if (!blocks.length) return;
+      visit(hover(blocks[0].mesh, -0.2, 1.3), () => blocks[0].mesh.position, () => { agent.sweep = true; emit('inspect'); }, 0.15);
+      visit(hover(blocks.at(-1).mesh, -0.2, 1.3), () => blocks.at(-1).mesh.position, () => { agent.sweep = false; }, 0.15);
+    } else if (path.includes('runbooks')) {
+      const tablets = runbookKey ? [runbooks.get(runbookKey)].filter(Boolean) : [...runbooks.values()];
+      for (const tablet of tablets) {
+        visit(hover(tablet.mesh, 0.25, 0.95), () => tablet.mesh.position, () => {
+          tablet.read = 1;
+          tablet.ping.v = 2.6;
+          emit('inspect');
+        });
+      }
+    }
+  }
+
+  function updateAgent(dt) {
+    const position = agent.group.position;
+    if (!agent.current && agent.queue.length) {
+      agent.current = agent.queue.shift();
+      agent.dwell = 0;
+    }
+    const stop = agent.current;
+    let target;
+    if (stop) {
+      target = stop.point();
+      if (!stop.arrived && position.distanceTo(target) < 0.3) {
+        stop.arrived = true;
+        agent.energy = Math.max(agent.energy, 1);
+        stop.onArrive?.();
+      }
+      if (stop.arrived) {
+        agent.dwell += dt;
+        // S'il a beaucoup de lectures en attente, il ne s'attarde pas.
+        if (agent.dwell >= (agent.queue.length > 5 ? 0.12 : stop.dwell)) agent.current = null;
+      }
+    } else if (agent.watching && !agent.active) {
+      target = new THREE.Vector3(
+        THREE.MathUtils.lerp(anchor.queue_tail.x, anchor.queue_head.x, 0.5 + 0.5 * Math.sin(time * 0.6)),
+        beltY + 1.7 + Math.sin(time * 1.3) * 0.06, 0.5);
+    } else {
+      target = anchor.agent_home.clone();
+      target.y += Math.sin(time * 1.3) * 0.08;
+    }
+    agent.velocity.addScaledVector(target.clone().sub(position), 38 * dt).multiplyScalar(1 - damp(9, dt)).clampLength(0, 9);
+    position.addScaledVector(agent.velocity, dt);
+
+    const awake = agent.active || stop ? 1 : agent.watching ? 0.65 : 0.25;
+    agent.level += (awake - agent.level) * damp(3, dt);
+    agent.energy *= 1 - damp(3, dt);
+    const glow = agent.level + agent.energy * 0.8;
+    agent.group.scale.setScalar(0.7 + 0.4 * agent.level + 0.2 * agent.energy);
+    agent.ring.rotation.set(time * 1.7, time * 1.1, 0);
+    agent.ring2.rotation.set(time * -1.3, 0, time * 1.9);
+    agent.halo.material.opacity = 0.3 + 0.5 * glow;
+    agent.light.intensity = 3 * glow;
+    if (agent.velocity.length() > 3.5) spark(position, idleColor, 0.5, 0.3, 0.45);   // sillage quand il file
+
+    // Faisceau de lecture vers ce qu'il examine ; en veille, vers le tapis sous lui.
+    const looking = stop?.arrived ? stop.look() : agent.watching && !agent.active && !stop ? new THREE.Vector3(position.x, beltY, 0) : null;
+    agent.rayOpacity += ((looking ? 0.5 : 0) - agent.rayOpacity) * damp(10, dt);
+    if (looking) agent.rayTo.copy(looking);
+    const along = agent.rayTo.clone().sub(position);
+    agent.ray.material.opacity = agent.rayOpacity * (0.75 + 0.25 * Math.sin(time * 28));
+    agent.ray.position.copy(position);
+    agent.ray.scale.set(1, Math.max(along.length(), 0.01), 1);
+    agent.ray.quaternion.setFromUnitVectors(UP, along.normalize());
+  }
+
+  // ---------------------------------------------------------------- clic sur un cube ou un deploy
+  const raycaster = new THREE.Raycaster();
+  function pickAt(event) {
+    const rect = renderer.domElement.getBoundingClientRect();
+    const pointer = new THREE.Vector2(((event.clientX - rect.left) / rect.width) * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
+    raycaster.setFromCamera(pointer, camera);
+    const targets = [
+      ...[...tickets.values()].filter((ticket) => ticket.mesh.visible).map((ticket) => ticket.mesh),
+      ...[...deployBlocks.values()].map((block) => block.mesh),
+    ];
+    return raycaster.intersectObjects(targets, false)[0]?.object.userData.pick ?? null;
+  }
+  renderer.domElement.addEventListener('pointermove', (event) => renderer.domElement.classList.toggle('pick', Boolean(pickAt(event))));
+  renderer.domElement.addEventListener('click', (event) => onEvent({ type: 'select', target: pickAt(event) }));
 
   // ---------------------------------------------------------------- caméra
   const cameraBase = new THREE.Vector3(0.4, 1.35, -0.2);
@@ -819,7 +1228,7 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     // Le regard glisse légèrement vers le cube en mouvement.
     const wantedX = cameraBase.x + (focus ? (focus.x - cameraBase.x) * 0.07 : 0);
     cameraTarget.x += (wantedX - cameraTarget.x) * damp(1.6, dt);
-    const azimuth = Math.sin(time * 0.12) * 0.07;
+    const azimuth = Math.sin(time * 0.12) * 0.05;
     const elevation = THREE.MathUtils.degToRad(25 + Math.sin(time * 0.09) * 0.6);
     camera.position.set(
       cameraTarget.x + distance * Math.sin(azimuth) * Math.cos(elevation),
@@ -905,9 +1314,23 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
       block.glow += ((block.linked ? 1 : 0) - block.glow) * damp(4, dt);
       spring(block.ping, 0, 220, 14, dt);
       block.mesh.scale.setScalar(1 + 0.5 * block.ping.x);
-      block.material.emissiveIntensity = 0.3 + block.glow * 0.9;
-      block.labelMaterial.color.setScalar(0.55 + block.glow * 0.45);
+      // Le bloc s'éclaire au passage de l'agent qui parcourt le journal des deploys.
+      if (agent.sweep && Math.abs(block.mesh.position.x - agent.group.position.x) < 1.0) block.scan = 1;
+      block.scan *= 1 - damp(2.2, dt);
+      block.material.emissiveIntensity = 0.3 + block.glow * 0.9 + block.scan * 1.1;
+      block.labelMaterial.color.setScalar(0.55 + block.glow * 0.45 + block.scan * 0.5);
     }
+    const used = new Set([...tickets.values()].filter((ticket) => ticket.zone !== 'queue' && !ticket.route).map((ticket) => ticket.vm.runbook));
+    for (const [key, tablet] of runbooks) {
+      tablet.glow += ((used.has(key) ? 1 : 0) - tablet.glow) * damp(3, dt);
+      tablet.read *= 1 - damp(0.9, dt);
+      spring(tablet.ping, 0, 220, 14, dt);
+      tablet.mesh.scale.setScalar(1 + 0.5 * tablet.ping.x);
+      tablet.material.emissiveIntensity = 0.25 + tablet.glow * 1.0 + tablet.read * 1.8;
+      tablet.labelMaterial.color.setScalar(0.5 + tablet.glow * 0.35 + tablet.read * 0.6);
+    }
+    growing += updateArcs(dt);
+    updateAgent(dt);
 
     // Tapis et portique.
     beltDrive += ((moving ? 1 : 0) - beltDrive) * damp(2.5, dt);
@@ -950,8 +1373,12 @@ export async function createTriageScene(container, { assetUrl = 'assets/triage-c
     update(model) {
       const initial = firstUpdate;
       update(model);
-      if (initial) for (const ticket of tickets.values()) ticket.instant = true;   // fils déjà tendus au chargement
+      if (initial) {
+        for (const ticket of tickets.values()) ticket.instant = true;   // fils déjà tendus au chargement
+        instantUntil = time + 0.6;
+      }
     },
+    inspect,
     dispose() {
       renderer.setAnimationLoop(null);
       resizeObserver.disconnect();
@@ -1020,6 +1447,47 @@ function makeTicketTexture(vm, text) {
       fitText(ctx, tag, w - 40, 26, 500);
       ctx.fillText(tag, w / 2, 218);
     }
+  });
+}
+
+function makeRunbookTexture(name) {
+  // Le nom du fichier sur deux lignes au plus, coupé à un tiret.
+  const words = name.split('-');
+  const half = Math.ceil(words.length / 2);
+  const lines = name.length > 14 && words.length > 1 ? [words.slice(0, half).join('-'), words.slice(half).join('-')] : [name];
+  return canvasTexture(384, 256, (ctx, w) => {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#5fe3b8';
+    ctx.font = `600 24px ${FONT}`;
+    ctx.fillText('R U N B O O K', w / 2, 44);
+    ctx.fillStyle = '#f2f5fa';
+    lines.forEach((line, i) => {
+      fitText(ctx, line, w - 30, 52);
+      ctx.fillText(line, w / 2, (lines.length === 1 ? 150 : 122) + i * 62);
+    });
+  });
+}
+
+// Cartouche d'une ligne, à la largeur de son texte.
+function makeTagTexture(text, color) {
+  const label = text.length > 44 ? `${text.slice(0, 43)}…` : text;
+  const measure = document.createElement('canvas').getContext('2d');
+  measure.font = `600 40px ${FONT}`;
+  const width = Math.ceil(measure.measureText(label).width) + 44;
+  return canvasTexture(width, 72, (ctx, w, h) => {
+    ctx.fillStyle = 'rgba(6, 8, 13, 0.88)';
+    ctx.beginPath();
+    ctx.roundRect(3, 3, w - 6, h - 6, 16);
+    ctx.fill();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#f2f5fa';
+    ctx.font = `600 40px ${FONT}`;
+    ctx.fillText(label, w / 2, h / 2 + 2);
   });
 }
 

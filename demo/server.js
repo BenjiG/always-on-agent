@@ -3,6 +3,10 @@
 //   node demo/server.js        → http://127.0.0.1:4747
 // Serves the dashboard, launches the two skills through headless Claude Code,
 // and streams the agents' activity to the browser over SSE.
+//
+// Beyond "run the routine", the server can: keep watch and start triage by itself when a ticket
+// arrives, drop a new ticket in issues/, record a human approval in a ticket, and replay the last
+// recorded routine without calling a model.
 
 const http = require('node:http');
 const fs = require('node:fs');
@@ -17,6 +21,8 @@ const ROOT = path.resolve(__dirname, '..');
 const PUBLIC = path.join(__dirname, 'public');
 const ISSUES_DIR = path.join(ROOT, 'issues');
 const POLICY_FILE = path.join(ROOT, 'compliance-policy.md');
+const RUNBOOKS_DIR = path.join(ROOT, 'runbooks');
+const RECORDING_FILE = path.join(__dirname, 'recordings', 'last-run.json');
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 4747;
 const CLAUDE_BIN = process.env.DEMO_CLAUDE_BIN || 'claude';
@@ -48,6 +54,11 @@ let busy = false;
 const clients = new Set();
 const issueCache = new Map(); // filename → last successfully parsed issue
 let headPolicy = null;
+let watching = false; // "veille": triage starts by itself when an untriaged ticket shows up
+const attempted = new Set(); // tickets the watch already sent to triage: one the agent leaves untriaged is not retried forever
+let recording = null; // the routine being recorded: { startedAt, base, last, events }
+let replay = null; // { timers } while a recorded routine is being replayed
+let canReplay = fs.existsSync(RECORDING_FILE);
 
 const normalize = (text) => text.replace(/\r\n/g, '\n');
 const anyRunning = () => Object.values(runs).some((r) => r.status === 'running');
@@ -61,6 +72,7 @@ function broadcast(event) {
 // builds the sentence (`act.<code>` in public/i18n.js). Only the agents' own words are sent as text.
 function pushActivity(task, kind, code, args = {}, text = '') {
   const entry = { seq: ++activitySeq, at: new Date().toISOString(), task, kind, code, args, text };
+  record({ type: 'activity', task, kind, code, args, text });
   activity.push(entry);
   if (activity.length > MAX_ACTIVITY) activity = activity.slice(-MAX_ACTIVITY);
   broadcast({ type: 'activity', entry });
@@ -95,18 +107,31 @@ async function readContracts() {
 
 async function readPolicy() {
   const text = normalize(await fsp.readFile(POLICY_FILE, 'utf8'));
-  const m = text.match(/within (\d+) hours/);
-  return { breachHours: m ? Number(m[1]) : null, drifted: headPolicy !== null && text !== headPolicy };
+  const hours = (source) => Number(source?.match(/within (\d+) hours/)?.[1]) || null;
+  return { breachHours: hours(text), baseBreachHours: hours(headPolicy), drifted: headPolicy !== null && text !== headPolicy };
 }
 
 async function readState() {
-  const [issues, contracts, policy, deploysRaw] = await Promise.all([
+  const [issues, contracts, policy, deploysRaw, runbooks] = await Promise.all([
     readIssues(),
     readContracts(),
     readPolicy(),
     fsp.readFile(path.join(ROOT, 'deploys', 'recent.json'), 'utf8'),
+    fsp.readdir(RUNBOOKS_DIR),
   ]);
-  return { issues, contracts, policy, deploys: JSON.parse(deploysRaw).deploys, runs, activity, activityEpoch };
+  return {
+    issues,
+    contracts,
+    policy,
+    deploys: JSON.parse(deploysRaw).deploys,
+    runbooks: runbooks.filter((f) => f.endsWith('.md')).sort(),
+    runs,
+    activity,
+    activityEpoch,
+    watching,
+    replaying: Boolean(replay),
+    canReplay,
+  };
 }
 
 // ---------- agent runs ----------
@@ -161,15 +186,18 @@ function handleStreamLine(task, line) {
   }
 }
 
-function startRun(task) {
+// `ids` narrows a triage run to the tickets that just arrived (the skill takes them as its argument).
+function startRun(task, ids = []) {
   if (runs[task].status === 'running') return false;
   const startedAt = new Date();
   runs[task] = { status: 'running', startedAt: startedAt.toISOString() };
+  record({ type: 'run', task, run: { status: 'running' } });
   pushActivity(task, 'start', 'start', { skill: TASKS[task].skill });
   broadcast({ type: 'state' });
 
+  const scope = ids.length ? `with the argument \`${ids.join(' ')}\` and follow it for those issues only` : 'and follow it for every applicable item';
   const prompt =
-    `Invoke the \`${TASKS[task].skill}\` skill and follow it for every applicable item.\n` +
+    `Invoke the \`${TASKS[task].skill}\` skill ${scope}.\n` +
     `Current UTC time: ${startedAt.toISOString()}.\n` +
     'This is an unattended routine run: do not ask questions, and do not run shell commands.';
 
@@ -196,7 +224,9 @@ function startRun(task) {
     run.endedAt = new Date().toISOString();
     run.durationMs = Date.now() - startedAt.getTime();
     pushActivity(task, run.status === 'done' ? 'end' : 'error', code, args);
+    record({ type: 'run', task, run: { status: run.status, durationMs: run.durationMs, costUsd: run.costUsd } });
     broadcast({ type: 'state' });
+    afterRun(task).catch((err) => console.error(err));
   };
 
   let child;
@@ -239,6 +269,226 @@ function startRun(task) {
   return true;
 }
 
+async function afterRun(task) {
+  if (!anyRunning()) await saveRecording();
+  if (task === 'triage') await wake(); // tickets that arrived while the agent was busy
+}
+
+// ---------- watch: the agent wakes up by itself ----------
+
+const needsTriage = (issue) =>
+  /^PROD-/.test(issue.id) &&
+  issue.status === 'open' &&
+  issue.severity == null &&
+  !(issue.labels || []).some((l) => l === 'triaged' || l === 'not-an-incident');
+
+async function wake() {
+  if (!watching || replay || busy || runs.triage.status === 'running') return;
+  const fresh = (await readIssues()).filter(needsTriage).map((i) => i.id).filter((id) => !attempted.has(id));
+  if (!fresh.length) return;
+  for (const id of fresh) attempted.add(id);
+  pushActivity('triage', 'wake', 'wake', { ids: fresh.join(', ') });
+  startRun('triage', fresh);
+}
+
+// ---------- new incident ----------
+
+// Ready-made tickets in the same fictional world as the rest of the repo. Each one is written so
+// that the deploy log and the runbooks have something to say about it.
+const INCIDENT_PRESETS = {
+  sessions: {
+    title: 'Users are logged out at random after about an hour',
+    reporter: 'customer-support@bts-synthetic.example',
+    body: 'Steady trickle of support tickets since the 14th: users are logged out mid-session, typically 50 to 70 minutes after signing in. Every tenant we checked is affected. Login itself works and shows no errors. The session dashboard shows Redis evictions climbing through the day.',
+  },
+  uploads: {
+    title: 'Large file uploads fail with 403 for Umbra Retail',
+    reporter: 'customer-success@bts-synthetic.example',
+    body: 'Enterprise customer Umbra Retail (900 seats) reports that uploads above roughly 200 MB fail with a 403 from the storage endpoint after several minutes of progress. Smaller files go through. They first noticed it on 17 May around midday UTC. Their catalogue import is blocked.',
+  },
+  pricing: {
+    title: 'Pricing page comparison table shows the old plan names',
+    reporter: 'marketing@bts-synthetic.example',
+    body: 'One prospect sent a screenshot: the comparison table on the pricing page still shows the old plan names while the header shows the new ones. Purely cosmetic, checkout uses the right plans. Not reproduced by anyone else so far.',
+  },
+  darkmode: {
+    title: 'Add a dark mode to the admin console',
+    reporter: 'priya.shah@bts-synthetic.example',
+    body: 'Several on-call engineers asked for a dark theme in the admin console for night shifts. Proposal: follow the OS preference by default, with a manual toggle in the user menu.',
+  },
+};
+
+const clean = (value, max) => String(value ?? '').replace(/[\u0000-\u0008\u000b-\u001f]/g, '').trim().slice(0, max);
+
+async function createIncident(body) {
+  const preset = INCIDENT_PRESETS[body.preset];
+  const title = preset ? preset.title : clean(body.title, 140);
+  const text = preset ? preset.body : clean(body.body, 1500);
+  if (!title || !text) return null;
+
+  const issues = await readIssues();
+  const { deploys } = JSON.parse(await fsp.readFile(path.join(ROOT, 'deploys', 'recent.json'), 'utf8'));
+  // The repo's "present" is the latest timestamp in the data, not the wall clock: the new ticket
+  // opens a few minutes after it.
+  const latest = Math.max(...issues.map((i) => Date.parse(i.opened_at)), ...deploys.map((d) => Date.parse(d.deployed_at)));
+  const number = Math.max(4500, ...issues.map((i) => Number(/^PROD-(\d+)$/.exec(i.id)?.[1]) || 0)) + 7;
+  const issue = {
+    id: `PROD-${number}`,
+    title,
+    status: 'open',
+    severity: null,
+    labels: [],
+    assignee: null,
+    opened_at: new Date(latest + 9 * 60_000).toISOString().replace('.000Z', 'Z'),
+    reporter: preset ? preset.reporter : 'demo-audience@bts-synthetic.example',
+    body: text,
+    comments: [],
+  };
+  await fsp.writeFile(path.join(ISSUES_DIR, `${issue.id}.json`), `${JSON.stringify(issue, null, 2)}\n`);
+  pushActivity('triage', 'incident', 'incident', { id: issue.id });
+  return issue;
+}
+
+// ---------- human approval ----------
+
+// A ticket the agent flagged `needs-human` waits for a person. Approving it is recorded in the
+// ticket itself, like everything else: a label and a comment.
+async function approve(id) {
+  if (!/^PROD-\d+$/.test(String(id))) return false;
+  const file = path.join(ISSUES_DIR, `${id}.json`);
+  const issue = JSON.parse(await fsp.readFile(file, 'utf8'));
+  const labels = Array.isArray(issue.labels) ? issue.labels : [];
+  if (!labels.includes('needs-human') || labels.includes('human-approved')) return false;
+  issue.labels = [...labels, 'human-approved'];
+  issue.comments = [...(issue.comments || []), { author: 'human-reviewer', at: new Date().toISOString(), body: 'Approved the recommended action.' }];
+  await fsp.writeFile(file, `${JSON.stringify(issue, null, 2)}\n`);
+  pushActivity('triage', 'approve', 'approve', { id });
+  return true;
+}
+
+// ---------- recording and replay ----------
+
+// A full routine is recorded as it happens: what the agents did (activity), what they wrote
+// (ticket files, policy) and when. Replaying it writes the same files at the same pace, so the
+// page behaves exactly as during the real run, without any call to a model.
+
+async function snapshot() {
+  const issues = {};
+  for (const file of (await fsp.readdir(ISSUES_DIR)).filter((f) => f.endsWith('.json')).sort()) {
+    issues[file] = await fsp.readFile(path.join(ISSUES_DIR, file), 'utf8');
+  }
+  return { issues, policy: await fsp.readFile(POLICY_FILE, 'utf8') };
+}
+
+function record(event) {
+  if (recording) recording.events.push({ t: Date.now() - recording.startedAt, ...event });
+}
+
+async function beginRecording() {
+  if (recording || replay) return;
+  const base = await snapshot();
+  recording = { startedAt: Date.now(), base, last: { issues: { ...base.issues }, policy: base.policy }, events: [] };
+}
+
+// Compares the files with what was last recorded and records the differences.
+async function recordFileChanges() {
+  if (!recording) return;
+  const session = recording;
+  const now = await snapshot();
+  if (recording !== session) return;
+  for (const [file, content] of Object.entries(now.issues)) {
+    if (session.last.issues[file] === content) continue;
+    try {
+      JSON.parse(content); // a half-written file is picked up on the next change
+    } catch {
+      continue;
+    }
+    session.last.issues[file] = content;
+    record({ type: 'issue', file, content });
+  }
+  for (const file of Object.keys(session.last.issues)) {
+    if (file in now.issues) continue;
+    delete session.last.issues[file];
+    record({ type: 'remove', file });
+  }
+  if (now.policy !== session.last.policy) {
+    session.last.policy = now.policy;
+    record({ type: 'policy', content: now.policy });
+  }
+}
+
+async function saveRecording() {
+  if (!recording) return;
+  await recordFileChanges();
+  const { startedAt, base, events } = recording;
+  recording = null;
+  await fsp.mkdir(path.dirname(RECORDING_FILE), { recursive: true });
+  await fsp.writeFile(RECORDING_FILE, JSON.stringify({ version: 1, recordedAt: new Date(startedAt).toISOString(), base, events }));
+  canReplay = true;
+  broadcast({ type: 'state' });
+}
+
+async function restore(base) {
+  for (const file of (await fsp.readdir(ISSUES_DIR)).filter((f) => f.endsWith('.json'))) {
+    if (!(file in base.issues)) await fsp.unlink(path.join(ISSUES_DIR, file));
+  }
+  for (const [file, content] of Object.entries(base.issues)) await fsp.writeFile(path.join(ISSUES_DIR, file), content);
+  await fsp.writeFile(POLICY_FILE, base.policy);
+}
+
+const issueFile = (file) => (/^[\w.-]+\.json$/.test(file) ? path.join(ISSUES_DIR, file) : null);
+
+function replayEvent(event) {
+  if (event.type === 'activity') {
+    pushActivity(event.task, event.kind, event.code, event.args, event.text);
+  } else if (event.type === 'run' && Object.hasOwn(TASKS, event.task)) {
+    const previous = runs[event.task];
+    runs[event.task] = event.run.status === 'running'
+      ? { status: 'running', startedAt: new Date().toISOString() }
+      : { ...previous, ...event.run, endedAt: new Date().toISOString() };
+    broadcast({ type: 'state' });
+  } else if (event.type === 'issue' && issueFile(event.file)) {
+    fsp.writeFile(issueFile(event.file), event.content).catch((err) => console.error(err));
+  } else if (event.type === 'remove' && issueFile(event.file)) {
+    fsp.unlink(issueFile(event.file)).catch(() => {});
+  } else if (event.type === 'policy') {
+    fsp.writeFile(POLICY_FILE, event.content).catch((err) => console.error(err));
+  }
+}
+
+async function startReplay(speed) {
+  const saved = JSON.parse(await fsp.readFile(RECORDING_FILE, 'utf8'));
+  replay = { timers: [] };
+  await restore(saved.base);
+  clearRuns();
+  broadcast({ type: 'state' });
+  const lead = 1200; // let the page show the untriaged tickets before the agents start
+  let end = lead;
+  for (const event of saved.events) {
+    const at = lead + event.t / speed;
+    end = Math.max(end, at);
+    replay.timers.push(setTimeout(() => replayEvent(event), at));
+  }
+  replay.timers.push(setTimeout(() => {
+    replay = null;
+    // Whatever the recording left untriaged stays that way: the watch must not start a real run for it.
+    readIssues().then((issues) => { for (const issue of issues) attempted.add(issue.id); broadcast({ type: 'state' }); });
+  }, end + 400));
+}
+
+function stopReplay() {
+  if (!replay) return;
+  for (const timer of replay.timers) clearTimeout(timer);
+  replay = null;
+}
+
+function clearRuns() {
+  for (const task of Object.keys(TASKS)) runs[task] = { status: 'idle' };
+  activity = [];
+  activityEpoch += 1;
+  issueCache.clear();
+}
+
 async function applyDrift() {
   const before = await fsp.readFile(POLICY_FILE, 'utf8');
   const after = before.replace('within 72 hours', 'within 12 hours').replace('>72 hours', '>12 hours');
@@ -251,15 +501,14 @@ async function applyDrift() {
 async function resetData() {
   await execFileP('git', ['checkout', 'HEAD', '--', 'issues', 'compliance-policy.md'], { cwd: ROOT });
   await execFileP('git', ['clean', '-f', '--', 'issues'], { cwd: ROOT });
-  for (const task of Object.keys(TASKS)) runs[task] = { status: 'idle' };
-  activity = [];
-  activityEpoch += 1;
-  issueCache.clear();
+  clearRuns();
+  attempted.clear();
+  recording = null;
 }
 
 // Serialises the state-changing endpoints: a run must not start while a reset is rewriting issues/.
 async function exclusive(res, action) {
-  if (busy || anyRunning()) return sendJson(res, 409, { code: 'busy', error: 'A routine is already running.' });
+  if (busy || replay || anyRunning()) return sendJson(res, 409, { code: 'busy', error: 'A routine is already running.' });
   busy = true;
   try {
     return await action();
@@ -334,8 +583,35 @@ async function handle(req, res) {
       const tasks = Array.isArray(body.tasks) ? body.tasks.filter((t) => Object.hasOwn(TASKS, t)) : [];
       if (!tasks.length) return sendJson(res, 400, { error: 'no valid task' });
       return exclusive(res, async () => {
-        tasks.forEach(startRun);
+        // Only the full routine is recorded: it is the one worth replaying.
+        if (tasks.length === Object.keys(TASKS).length) await beginRecording();
+        tasks.forEach((task) => startRun(task));
         return sendJson(res, 202, { started: tasks });
+      });
+    }
+    if (url.pathname === '/api/watch') {
+      watching = Boolean(body.on);
+      broadcast({ type: 'state' });
+      await wake();
+      return sendJson(res, 200, { watching });
+    }
+    if (url.pathname === '/api/incident') {
+      if (busy || replay) return sendJson(res, 409, { code: 'busy', error: 'A routine is already running.' });
+      const issue = await createIncident(body);
+      if (!issue) return sendJson(res, 400, { code: 'incidentEmpty', error: 'A title and a description are required.' });
+      return sendJson(res, 201, { id: issue.id });
+    }
+    if (url.pathname === '/api/approve') {
+      return exclusive(res, async () => {
+        if (!(await approve(body.id).catch(() => false))) return sendJson(res, 409, { code: 'notAwaiting', error: 'This ticket is not waiting for approval.' });
+        return sendJson(res, 200, { ok: true });
+      });
+    }
+    if (url.pathname === '/api/replay') {
+      if (!canReplay) return sendJson(res, 409, { code: 'noRecording', error: 'No recorded routine yet.' });
+      return exclusive(res, async () => {
+        await startReplay(Math.min(4, Math.max(0.5, Number(body.speed) || 1)));
+        return sendJson(res, 202, { replaying: true });
       });
     }
     if (url.pathname === '/api/drift') {
@@ -346,6 +622,8 @@ async function handle(req, res) {
       });
     }
     if (url.pathname === '/api/reset') {
+      stopReplay(); // a replay can be cut short; a real run cannot
+      if (!children.size) clearRuns(); // runs shown as "running" by a replay have no process behind them
       return exclusive(res, async () => {
         await resetData();
         broadcast({ type: 'state' });
@@ -364,7 +642,10 @@ function watch() {
   let timer = null;
   const notify = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => broadcast({ type: 'state' }), 150);
+    timer = setTimeout(() => {
+      broadcast({ type: 'state' });
+      recordFileChanges().then(wake).catch((err) => console.error(err));
+    }, 150);
   };
   fs.watch(ISSUES_DIR, notify);
   fs.watch(ROOT, (_event, filename) => {

@@ -38,11 +38,13 @@ Edit the issue file in place, preserving all existing fields and 2-space JSON fo
 {
   "author": "ops-agent",
   "at": "<current UTC time, ISO-8601>",
-  "body": "**Assessment:** ...\n**Evidence:** ...\n**Suspected deploy:** <service> <version> (<gap> before onset) | none\n**Runbook:** <path> | none\n**Related:** <issue ids> | none\n**Recommended action:** ...\n**Confidence:** high | medium | low"
+  "body": "**Assessment:** ...\n**Evidence:** ...\n**Suspected deploy:** <service> <version> (<gap> before onset) | none\n**Ruled out:** <service> <version> (<reason>) | none\n**Runbook:** <path> | none\n**Related:** <issue ids> | none\n**Recommended action:** ...\n**Confidence:** high | medium | low"
 }
 ```
 
-Keep each `**Key:**` on its own line with exactly these names — the dashboard in `demo/` parses them. In `Suspected deploy`, write each deploy as `<service> <version>` exactly as they appear in `deploys/recent.json`; list several separated by `;` when more than one contributes.
+Keep each `**Key:**` on its own line with exactly these names — the dashboard in `demo/` parses them. In `Suspected deploy`, write each deploy as `<service> <version>` exactly as they appear in `deploys/recent.json`; list several separated by `;` when more than one contributes. Keep the parenthesis short (a time gap, a few words): the dashboard shows it next to the link.
+
+`Ruled out` lists the deploys you examined as a possible cause and discarded, in the same `<service> <version> (<reason>)` form separated by `;`. Only list real candidates — a deploy to the affected service, or one close in time — with the fact that clears it in a few words (`deployed after the issue opened`, `copy change only`). Write `none` when no other deploy was worth considering.
 
 When the issue names an affected customer, add one more line, `**Customer update draft:**`, with a two-to-three sentence message the CSM can send: what is happening, what is being done, no internal detail and no promised time unless the evidence supports one.
 

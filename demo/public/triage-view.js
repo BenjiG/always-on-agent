@@ -14,6 +14,7 @@ try {
   const scene = await createTriageScene(stage, { onEvent });
   const push = () => window.triageModel && scene.update(window.triageModel);
   document.addEventListener('triage-model', push);
+  document.addEventListener('triage-activity', ({ detail }) => scene.inspect(detail));   // l'agent va là où il lit
   push();
 } catch (error) {
   // Le reste du dashboard ne dépend pas de la 3D : on signale et on s'arrête là.

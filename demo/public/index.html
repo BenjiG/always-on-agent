@@ -24,8 +24,11 @@
       <span class="score-bar" aria-hidden="true"><i id="score-fill"></i></span>
     </div>
     <div class="actions">
-      <button class="btn primary" id="btn-run" data-i18n="btn.run"></button>
+      <button class="btn primary" id="btn-run" data-i18n="btn.run" data-i18n-title="btn.run.title"></button>
+      <button class="btn" id="btn-incident" data-i18n="btn.incident" data-i18n-title="btn.incident.title"></button>
+      <button class="btn toggle" id="btn-watch" aria-pressed="false" data-i18n="btn.watch" data-i18n-title="btn.watch.title"></button>
       <button class="btn" id="btn-drift" data-i18n="btn.drift" data-i18n-title="btn.drift.title"></button>
+      <button class="btn ghost" id="btn-replay" data-i18n="btn.replay" data-i18n-title="btn.replay.title"></button>
       <button class="btn ghost" id="btn-reset" data-i18n="btn.reset"></button>
       <div class="lang" role="group" data-i18n-aria-label="lang.aria">
         <button class="btn ghost" data-lang="fr" lang="fr">FR</button>
@@ -60,6 +63,11 @@
             <li><span class="swatch p3"></span>P3</li>
             <li><span class="swatch other"></span><span data-i18n="legend.other"></span></li>
           </ul>
+          <div id="triage-info" class="triage-info" hidden></div>
+          <div class="triage-bar">
+            <div id="triage-await" class="triage-await" hidden></div>
+            <div id="triage-slate" class="triage-slate" role="status" hidden></div>
+          </div>
         </div>
       </section>
 
@@ -118,6 +126,24 @@
 
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
   <div id="toasts" class="toasts"></div>
+  <dialog id="incident-dialog" class="dialog">
+    <button class="info-close" data-close data-i18n-aria-label="incident.close">✕</button>
+    <h2 data-i18n="incident.title"></h2>
+    <p class="sub" data-i18n="incident.sub"></p>
+    <h3 data-i18n="incident.presets"></h3>
+    <div class="presets">
+      <button class="btn" data-preset="sessions" data-i18n="incident.preset.sessions"></button>
+      <button class="btn" data-preset="uploads" data-i18n="incident.preset.uploads"></button>
+      <button class="btn" data-preset="pricing" data-i18n="incident.preset.pricing"></button>
+      <button class="btn" data-preset="darkmode" data-i18n="incident.preset.darkmode"></button>
+    </div>
+    <h3 data-i18n="incident.custom"></h3>
+    <form id="incident-form">
+      <label><span data-i18n="incident.field.title"></span><input name="title" maxlength="140" required></label>
+      <label><span data-i18n="incident.field.body"></span><textarea name="body" rows="4" maxlength="1500" required></textarea></label>
+      <button class="btn primary" data-i18n="incident.submit"></button>
+    </form>
+  </dialog>
   <script src="/i18n.js"></script>
   <script src="/fun.js"></script>
   <script src="/app.js"></script>

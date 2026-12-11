@@ -40,23 +40,32 @@ const tileValues = new Map();
 
 function parseFields(body) {
   const fields = [];
-  const re = /\*\*([^*\n]+?):\*\*[ \tk]*([\s\S]*?)(?=\n\s*\*\*[^*\n]+?:\*\*|$)/g;
+  const re = /\*\*([^*\n]+?):\*\*[ \t]*([\s\S]*?)(?=\n\s*\*\*[^*\n]+?:\*\*|$)/g;
   let m;
   while ((m = re.exec(body))) fields.push({ key: m[1].trim(), value: m[2].trim() });
   return fields.length ? fields : [{ key: t('tk.analysis'), value: body.trim() }];
 }
 
-// The triage skill writes suspected deploys as "<service> <version> (...)" entries separated by ";".
-function namesDeploy(text, deploy) {
-  const prefix = `${deploy.service} ${deploy.version}`;
-  return text.split(';').some((entry) => {
+// The triage skill writes deploys as "<service> <version> (<note>)" entries separated by ";", both
+// for the ones it suspects and for the ones it ruled out. Returns the deploys named, with their note.
+function deploysNamed(text, deploys) {
+  const named = [];
+  for (const entry of text.split(';')) {
     const e = entry.trim();
-    return e.startsWith(prefix) && !/^(\d|\.\d)/.test(e.slice(prefix.length));
-  });
+    const deploy = deploys.find((d) => {
+      const prefix = `${d.service} ${d.version}`;
+      return e.startsWith(prefix) && !/^(\d|\.\d)/.test(e.slice(prefix.length));
+    });
+    if (deploy && !named.some((n) => n.deploy === deploy)) named.push({ deploy, note: e.match(/\(([^)]*)\)/)?.[1].trim() || '' });
+  }
+  return named;
 }
 
+// The agent's analysis is its last comment written with `**Key:**` fields. A later comment (a human
+// approval, for instance) does not replace it.
 function lastAnalysis(issue) {
-  const comment = [...(issue.comments || [])].reverse().find((c) => c && typeof c.body === 'string');
+  const comments = [...(issue.comments || [])].reverse().filter((c) => c && typeof c.body === 'string');
+  const comment = comments.find((c) => /\*\*[^*\n]+?:\*\*/.test(c.body)) || comments.find((c) => c.author !== 'human-reviewer') || comments[0];
   return comment ? parseFields(comment.body) : [];
 }
 
@@ -68,13 +77,18 @@ function derive(s) {
     const labels = Array.isArray(issue.labels) ? issue.labels : [];
     const fields = lastAnalysis(issue);
     const field = (name) => fields.find((f) => f.key.toLowerCase() === name)?.value || '';
-    const suspectText = field('suspected deploy');
+    const suspected = deploysNamed(field('suspected deploy'), s.deploys);
     return {
       issue,
       labels,
       fields,
       triaged: issue.severity != null || labels.includes('triaged') || labels.includes('not-an-incident'),
-      suspects: s.deploys.filter((d) => namesDeploy(suspectText, d)),
+      suspects: suspected.map((n) => n.deploy),
+      suspected,
+      ruledOut: deploysNamed(field('ruled out'), s.deploys).filter((n) => !suspected.some((x) => x.deploy === n.deploy)),
+      runbook: field('runbook').match(/runbooks\/([\w.-]+\.md)/)?.[1] || null,
+      // Flagged for a person by the agent, and not approved yet.
+      awaiting: labels.includes('needs-human') && !labels.includes('human-approved'),
       lowConfidence: /^low/i.test(field('confidence')),
       customerDraft: field('customer update draft'),
       related: (field('related').match(/PROD-\d+/g) || []).filter((id) => id !== issue.id && prod.some((p) => p.id === id)),
@@ -151,7 +165,12 @@ function renderHeader() {
       if (r.status === 'error') return t('status.error', { task: taskLabel(task) });
       return t('status.done', { task: taskLabel(task), time: duration(r.durationMs) });
     });
-  $('#status-line').textContent = parts.length ? parts.join('  ·  ') : t('status.idle');
+  if (state.replaying) parts.unshift(t('status.replay'));
+  $('#status-line').textContent = parts.length ? parts.join('  ·  ') : t(state.watching ? 'status.watching' : 'status.idle');
+  $('#btn-watch').setAttribute('aria-pressed', String(state.watching));
+  $('#btn-replay').disabled = running || state.replaying || !state.canReplay;
+  $('#btn-incident').disabled = state.replaying;
+  $('#pulse').classList.toggle('watch', state.watching && !running);
   $('#pulse').classList.toggle('on', running);
   $('#btn-run').disabled = running;
   $('#btn-reset').disabled = running;
@@ -204,15 +223,96 @@ function publishTriage() {
         kind: tk.labels.includes('not-an-incident') ? 'other' : 'incident',
         severity: tk.issue.severity,
         triaged: tk.triaged,
+        hold: tk.awaiting,
         labels: tk.labels,
-        deploys: tk.suspects.map(key),
+        deploys: tk.suspected.map((n) => ({ key: key(n.deploy), note: n.note })),
+        ruledOut: tk.ruledOut.map((n) => ({ key: key(n.deploy), note: n.note })),
+        runbook: tk.runbook,
       })),
     deploys: [...state.deploys]
       .sort((a, b) => new Date(a.deployed_at) - new Date(b.deployed_at))
       .map((d) => ({ key: key(d), service: d.service, version: d.version, deployedAt: d.deployed_at })),
-    otherLabel: t('sticker.other'),
+    runbooks: state.runbooks.map((file) => ({ key: file, label: file.replace(/\.md$/, '') })),
+    pairs: view.relatedPairs,
+    agent: { active: state.runs.triage.status === 'running', watching: state.watching },
+    text: { other: t('sticker.other'), sameCause: t('scene.sameCause'), awaiting: t('scene.awaiting') },
   };
   document.dispatchEvent(new Event('triage-model'));
+}
+
+// What the agent is doing right now, for the 3D scene: it flies to the file it reads or writes.
+function publishActivity(entry) {
+  if (entry.task !== 'triage' || !['read', 'write', 'search', 'list'].includes(entry.code)) return;
+  document.dispatchEvent(new CustomEvent('triage-activity', { detail: { code: entry.code, path: entry.args?.path || entry.args?.pattern || '' } }));
+}
+
+// ---------- overlays on the 3D stage: ticket detail, approvals, end-of-run summary ----------
+
+let selected = null; // { type: 'ticket' | 'deploy', key } picked in the 3D scene
+let slateDismissed = false;
+
+function approveButton(tk, label) {
+  return `<button class="btn primary small" data-approve="${esc(tk.issue.id)}">${esc(label)}</button>`;
+}
+
+function renderInfo() {
+  const el = $('#triage-info');
+  const tk = selected?.type === 'ticket' && view.tickets.find((x) => x.issue.id === selected.key);
+  const deploy = selected?.type === 'deploy' && state.deploys.find((d) => `${d.service} ${d.version}` === selected.key);
+  el.hidden = !tk && !deploy;
+  if (tk) {
+    const { issue } = tk;
+    const sev = issue.severity;
+    const wanted = ['assessment', 'suspected deploy', 'ruled out', 'runbook', 'recommended action', 'confidence'];
+    const fields = tk.fields.filter((f) => wanted.includes(f.key.toLowerCase()));
+    el.innerHTML = `<button class="info-close" data-close aria-label="${esc(t('info.close'))}">✕</button>
+      <div class="ticket-top"><span class="ticket-id">${esc(issue.id)}</span>${
+        sev ? `<span class="badge"><span class="dot sev-${esc(sev)}"></span>${esc(severityLabel(sev))}</span>` : `<span class="badge pending">${esc(t(tk.triaged ? 'tk.other' : 'tk.untriaged'))}</span>`
+      }</div>
+      <h3>${esc(issue.title)}</h3>
+      ${tk.triaged ? fieldList(fields.length ? fields : tk.fields) : `<p class="sub">${esc(t('info.untriaged'))}</p>`}
+      ${tk.awaiting ? approveButton(tk, t('tk.approve')) : ''}`;
+  } else if (deploy) {
+    el.innerHTML = `<button class="info-close" data-close aria-label="${esc(t('info.close'))}">✕</button>
+      <div class="ticket-top"><span class="ticket-id">${esc(t('info.deploy'))}</span></div>
+      <h3>${esc(`${deploy.service} ${deploy.version}`)}</h3>
+      ${fieldList([
+        { key: t('th.deployed'), value: when(deploy.deployed_at) },
+        { key: t('th.summary'), value: deploy.summary },
+        { key: t('info.files'), value: (deploy.files_changed || []).join(', ') },
+        { key: t('th.rollback'), value: deploy.rollback_available ? t('tl.rollback.yes', { version: deploy.last_known_good }) : t('tl.rollback.no') },
+      ])}`;
+  }
+}
+
+function renderAwaiting() {
+  const waiting = view.tickets.filter((tk) => tk.awaiting);
+  const el = $('#triage-await');
+  el.hidden = waiting.length === 0;
+  el.innerHTML = `<span>${esc(t('await.prompt', { n: waiting.length }))}</span>${waiting.map((tk) => approveButton(tk, t('await.approve', { id: tk.issue.id }))).join('')}`;
+}
+
+// The run in figures, once the agents are done.
+function renderSlate() {
+  const el = $('#triage-slate');
+  const runs = Object.values(state.runs);
+  const finished = runs.filter((r) => r.status === 'done' || r.status === 'error');
+  const running = runs.some((r) => r.status === 'running');
+  if (running) slateDismissed = false;
+  el.hidden = running || !finished.length || slateDismissed;
+  if (el.hidden) return;
+  const { tickets, relatedPairs, cells } = view;
+  const cost = finished.reduce((sum, r) => sum + (r.costUsd || 0), 0);
+  const wall = Math.max(...finished.map((r) => +new Date(r.endedAt))) - Math.min(...finished.map((r) => +new Date(r.startedAt)));
+  const facts = [
+    t('slate.triaged', { n: tickets.filter((tk) => tk.triaged).length, total: tickets.length }),
+    t('slate.linked', { n: tickets.filter((tk) => tk.suspects.length).length }),
+    relatedPairs.length ? t('slate.pairs', { n: relatedPairs.length }) : '',
+    cells.size ? t('slate.findings', { n: cells.size }) : '',
+    Number.isFinite(wall) ? t('slate.duration', { time: duration(wall) }) : '',
+    cost > 0 ? t('slate.cost', { cost: new Intl.NumberFormat(I18n.locale, { style: 'currency', currency: 'USD' }).format(cost) }) : '',
+  ].filter(Boolean);
+  el.innerHTML = `<strong>${esc(t('slate.title'))}</strong>${facts.map((f) => `<span>${esc(f)}</span>`).join('')}<button class="info-close" data-close aria-label="${esc(t('info.close'))}">✕</button>`;
 }
 
 // ---------- timeline ----------
@@ -355,8 +455,9 @@ function renderTickets() {
         ? `<span class="badge"><span class="dot sev-${esc(sev)}"></span>${esc(severityLabel(sev))}</span>`
         : `<span class="badge pending">${esc(t(tk.triaged ? 'tk.other' : 'tk.untriaged'))}</span>`;
       const chips = tk.labels
-        .map((l) => `<span class="chip${l === 'needs-human' ? ' human' : ''}">${esc(l)}</span>`)
+        .map((l) => `<span class="chip${l === 'needs-human' ? ' human' : l === 'human-approved' ? ' approved' : ''}">${esc(l)}</span>`)
         .join('');
+      const approval = tk.awaiting ? `<div class="approval"><span>${esc(t('tk.awaiting'))}</span>${approveButton(tk, t('tk.approve'))}</div>` : '';
       const head = tk.fields[0];
       const analysis = tk.fields.length
         ? `<div class="analysis"><p class="excerpt">${inline(head.value)}</p>${
@@ -369,6 +470,7 @@ function renderTickets() {
         <div class="meta">${esc(t('tl.opened', { when: when(issue.opened_at) }))}${issue.assignee ? ` · ${esc(issue.assignee)}` : ''}</div>
         ${chips ? `<div class="chips">${chips}</div>` : ''}
         ${analysis}
+        ${approval}
       </article>`;
     })
     .join('');
@@ -384,7 +486,11 @@ function renderMatrix() {
   const { policy, contracts } = state;
   $('#matrix-sub').innerHTML =
     t('cp.sub', { contracts: contracts.length, rules: RULES.length }) +
-    (policy.drifted ? ` · <strong>${esc(t('cp.drifted'))}</strong>` : '');
+    (policy.drifted ? ` · <strong>${esc(t('cp.drifted'))}</strong>` : '') +
+    (policy.drifted && policy.baseBreachHours && policy.baseBreachHours !== policy.breachHours
+      ? `<span class="policy-diff">${esc(t('cp.diff'))} <s>${policy.baseBreachHours} h</s> → <strong>${policy.breachHours} h</strong></span>`
+      : '');
+  let flips = 0;
 
   const head = contracts
     .map((c) => `<th class="vendor" scope="col">${esc(c.vendor)}<small>${esc(c.file)}</small></th>`)
@@ -403,13 +509,17 @@ function renderMatrix() {
         const [icon, text] = [CELL_ICON[kind], esc(t(`cell.${kind}`))];
         const cls = kind === 'pending' ? 'unknown' : kind;
         const inert = kind === 'unknown' || kind === 'pending';
-        return `<td><button class="cell ${cls}${changed ? ' changed' : ''}" data-key="${esc(key)}" aria-pressed="${selectedCell === key}"${inert ? ' disabled' : ''}><span class="ico" aria-hidden="true">${icon}</span>${text}</button></td>`;
+        // A cell that turns into a finding flips in, one after another: that is the drift made visible.
+        const flip = changed && (kind === 'violation' || kind === 'ambiguous');
+        const delay = flip ? ` style="animation-delay:${flips++ * 170}ms"` : '';
+        return `<td><button class="cell ${cls}${changed ? ' changed' : ''}${flip ? ' flip' : ''}"${delay} data-key="${esc(key)}" aria-pressed="${selectedCell === key}"${inert ? ' disabled' : ''}><span class="ico" aria-hidden="true">${icon}</span>${text}</button></td>`;
       })
       .join('');
     return `<tr><th class="rule" scope="row">${esc(ruleLabel(rule))}${hint}</th>${tds}</tr>`;
   }).join('');
   $('#matrix').innerHTML = `<table class="matrix"><thead><tr><th scope="col">${esc(t('cp.rule'))}</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
   renderMatrixDetail();
+  if (flips) Fun.cascade(flips, 170);
 }
 
 function renderMatrixDetail() {
@@ -456,6 +566,7 @@ function appendActivity(entry) {
   el.querySelector('.empty')?.remove();
   el.insertAdjacentHTML('beforeend', activityItem(entry));
   if (pinned) el.scrollTop = el.scrollHeight;
+  publishActivity(entry);
 }
 
 // A state snapshot can be older than entries already received over SSE: keep those.
@@ -473,7 +584,11 @@ function render() {
   const scan = state.runs.compliance.status;
   renderHeader();
   setSection('tiles', issuesSig + scan + state.contracts.length, renderTiles);
-  setSection('triage', issuesSig + JSON.stringify(state.deploys) + I18n.lang, publishTriage);
+  const agentSig = state.runs.triage.status + state.watching;
+  setSection('triage', issuesSig + JSON.stringify(state.deploys) + state.runbooks.join() + agentSig + I18n.lang, publishTriage);
+  setSection('info', JSON.stringify(selected) + issuesSig + I18n.lang, renderInfo);
+  setSection('await', JSON.stringify(view.tickets.filter((tk) => tk.awaiting).map((tk) => tk.issue.id)) + I18n.lang, renderAwaiting);
+  setSection('slate', issuesSig + JSON.stringify(state.runs) + slateDismissed + I18n.lang, renderSlate);
   setSection('timeline', issuesSig + JSON.stringify(state.deploys) + $('#timeline').clientWidth, renderTimeline);
   setSection('tickets', JSON.stringify(view.tickets.map((tk) => tk.issue)), renderTickets);
   setSection('matrix', JSON.stringify(view.comp) + scan + JSON.stringify(state.policy) + JSON.stringify(state.contracts) + selectedCell, renderMatrix);
@@ -557,10 +672,73 @@ function bind() {
     if (state) render();
   });
 
-  $('#btn-run').addEventListener('click', () => post('/api/run', { tasks: ['triage', 'compliance'] }));
-  $('#btn-drift').addEventListener('click', () => post('/api/drift'));
+  const run = () => post('/api/run', { tasks: ['triage', 'compliance'] });
+  const toggleWatch = () => post('/api/watch', { on: !state?.watching });
+  const replay = () => post('/api/replay');
+  const incident = (body) => post('/api/incident', body);
+  $('#btn-run').addEventListener('click', run);
+  $('#btn-watch').addEventListener('click', toggleWatch);
+  $('#btn-replay').addEventListener('click', replay);
+  $('#btn-drift').addEventListener('click', () => {
+    post('/api/drift');
+    $('#matrix').closest('.card').scrollIntoView({ behavior: 'smooth', block: 'center' }); // where the change will show
+  });
+
+  // New incident: ready-made scenarios, or a ticket typed on the spot.
+  const dialog = $('#incident-dialog');
+  $('#btn-incident').addEventListener('click', () => dialog.showModal());
+  dialog.addEventListener('click', (e) => {
+    const preset = e.target.closest('[data-preset]')?.dataset.preset;
+    if (preset) incident({ preset });
+    if (preset || e.target === dialog || e.target.closest('[data-close]')) dialog.close();
+  });
+  $('#incident-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const form = new FormData(e.target);
+    incident({ title: form.get('title'), body: form.get('body') });
+    e.target.reset();
+    dialog.close();
+  });
+
+  // Approvals can be given from a ticket card or from the overlays on the 3D stage.
+  document.addEventListener('click', (e) => {
+    const id = e.target.closest?.('[data-approve]')?.dataset.approve;
+    if (id) post('/api/approve', { id });
+  });
+  $('#triage-info').addEventListener('click', (e) => {
+    if (!e.target.closest('[data-close]')) return;
+    selected = null;
+    render();
+  });
+  $('#triage-slate').addEventListener('click', (e) => {
+    if (!e.target.closest('[data-close]')) return;
+    slateDismissed = true;
+    render();
+  });
+  document.addEventListener('triage-fx', ({ detail }) => {
+    if (detail.type !== 'select') return;
+    selected = detail.target;
+    if (state) render();
+  });
+
+  // Presenter shortcuts, also usable in full screen where the header is out of sight.
+  const PRESETS = ['sessions', 'uploads', 'pricing', 'darkmode'];
+  let nextPreset = 0;
+  const SHORTCUTS = {
+    r: run,
+    v: toggleWatch,
+    p: replay,
+    n: () => incident({ preset: PRESETS[nextPreset++ % PRESETS.length] }),
+    a: () => { const tk = view?.tickets.find((x) => x.awaiting); if (tk) post('/api/approve', { id: tk.issue.id }); },
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.('input, textarea, dialog[open]')) return;
+    if (e.key === 'Escape' && selected) { selected = null; render(); }
+    SHORTCUTS[e.key.toLowerCase()]?.();
+  });
   $('#btn-reset').addEventListener('click', () => {
     selectedCell = null;
+    selected = null;
     seenLinks.clear();
     openTickets.clear();
     post('/api/reset');
