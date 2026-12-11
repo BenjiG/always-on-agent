@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Always-On Ops Agent — démo</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="pulse" id="pulse" aria-hidden="true"></span>
+      <div>
+        <h1>Always-On Ops Agent</h1>
+        <p id="status-line">En veille</p>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" id="btn-run">Lancer la routine</button>
+      <button class="btn" id="btn-drift" title="Durcit la politique (notification de faille : 72 h → 12 h) puis relance le contrôle de conformité">Simuler une dérive de politique</button>
+      <button class="btn ghost" id="btn-reset">Réinitialiser</button>
+      <button class="btn ghost icon" id="btn-theme" aria-label="Basculer le thème clair / sombre">◐</button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner" role="alert" hidden></div>
+
+  <main class="layout">
+    <div class="main">
+      <section class="tiles" id="tiles" aria-label="Indicateurs"></section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Incidents et déploiements</h2>
+            <p class="sub">Chaque ticket est placé à son heure d'ouverture, chaque déploiement sur la ligne de son service (UTC).</p>
+          </div>
+          <ul class="legend" aria-label="Légende">
+            <li><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" class="lg-ticket"/></svg>Ticket</li>
+            <li><svg width="14" height="14" aria-hidden="true"><rect x="3" y="3" width="8" height="8" transform="rotate(45 7 7)" class="lg-deploy"/></svg>Déploiement</li>
+            <li><svg width="22" height="14" aria-hidden="true"><path d="M1 7H21" class="lg-cause"/></svg>Cause suspectée</li>
+            <li><svg width="22" height="14" aria-hidden="true"><path d="M1 12C5 1 17 1 21 12" class="lg-related"/></svg>Même cause</li>
+          </ul>
+        </div>
+        <div id="timeline" class="timeline"></div>
+        <details class="table-view">
+          <summary>Vue tableau</summary>
+          <div id="timeline-table"></div>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Tickets</h2>
+            <p class="sub">L'agent écrit la sévérité, les labels et son analyse directement dans chaque fichier <code>issues/*.json</code>.</p>
+          </div>
+        </div>
+        <div id="tickets" class="tickets"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Conformité des contrats fournisseurs</h2>
+            <p class="sub" id="matrix-sub"></p>
+          </div>
+        </div>
+        <div id="matrix"></div>
+        <div id="matrix-detail" class="detail" hidden></div>
+      </section>
+    </div>
+
+    <aside class="side card" aria-label="Activité des agents">
+      <div class="card-head">
+        <div>
+          <h2>Activité en direct</h2>
+          <p class="sub" id="activity-sub">Aucune routine lancée</p>
+        </div>
+      </div>
+      <ol id="activity" class="activity" aria-live="polite"></ol>
+    </aside>
+  </main>
+
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>
