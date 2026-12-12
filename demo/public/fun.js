@@ -79,6 +79,11 @@ const Fun = (() => {
     other: () => notes([523, 392], { type: 'sine', step: 0.1, gain: 0.5 }),
     divert: () => { noise({ dur: 0.07, from: 1800, to: 500, gain: 0.5 }); tone({ type: 'square', from: 240, to: 180, dur: 0.06, gain: 0.25 }); },
     link: () => notes([784, 1175], { type: 'sine', step: 0.07, dur: 0.22, gain: 0.6 }),
+    reject: () => notes([440, 330], { type: 'sine', step: 0.09, dur: 0.14, gain: 0.4 }),
+    inspect: () => tone({ from: 1500, to: 2100, dur: 0.06, gain: 0.18 }),
+    incoming: () => notes([880, 660, 880, 660], { type: 'square', step: 0.12, dur: 0.1, gain: 0.3 }),
+    wake: () => { tone({ from: 220, to: 880, dur: 0.5, gain: 0.4 }); notes([659, 988], { step: 0.14, dur: 0.2, gain: 0.5 }); },
+    approve: () => notes([523, 784, 1047], { step: 0.07, dur: 0.24, gain: 0.7 }),
     // Dashboard
     violation: () => tone({ type: 'sawtooth', from: 150, to: 110, dur: 0.2, gain: 0.4 }),
     badge: () => notes([523, 659, 784, 1047], { step: 0.075, dur: 0.2 }),
@@ -99,8 +104,8 @@ const Fun = (() => {
 
   // ---------- score and levels ----------
 
-  const POINTS = { severity: 100, notAnIncident: 50, deployLink: 150, sameCause: 200, finding: 40 };
-  const LEVELS = [0, 100, 500, 1000, 1500];   // score needed for level.0 … level.4
+  const POINTS = { severity: 100, notAnIncident: 50, deployLink: 150, sameCause: 200, finding: 40, ruledOut: 30, approval: 80 };
+  const LEVELS = [0, 100, 500, 1100, 1700];   // score needed for level.0 … level.4
 
   function scoreOf(view) {
     const { tickets, relatedPairs, cells } = view;
@@ -108,6 +113,8 @@ const Fun = (() => {
       + tickets.filter((x) => x.labels.includes('not-an-incident')).length * POINTS.notAnIncident
       + tickets.filter((x) => x.suspects.length).length * POINTS.deployLink
       + relatedPairs.length * POINTS.sameCause
+      + tickets.reduce((sum, x) => sum + x.ruledOut.length, 0) * POINTS.ruledOut
+      + tickets.filter((x) => x.labels.includes('human-approved')).length * POINTS.approval
       + cells.size * POINTS.finding;
   }
 
@@ -155,6 +162,8 @@ const Fun = (() => {
     ['clear', '🏁', (v) => v.tickets.length > 0 && v.tickets.every((x) => x.triaged)],
     ['auditor', '🛡️', (v, s) => v.cells.size > 0 || s.runs.compliance.status === 'done'],
     ['drift', '⚡', (v, s) => s.policy.drifted && s.runs.compliance.status === 'done'],
+    ['vigil', '👁️', (v, s) => s.activity.some((entry) => entry.code === 'wake')],
+    ['greenlight', '✅', (v) => v.tickets.some((x) => x.labels.includes('human-approved'))],
   ];
   let unlocked = new Set();
 
@@ -277,6 +286,9 @@ const Fun = (() => {
     } else if (type === 'scan') play('scan');
     else if (type === 'divert') play('divert');
     else if (type === 'link') play('link');
+    else if (type === 'reject') play('reject');
+    else if (type === 'inspect') play('inspect');
+    else if (type === 'approve') play('approve');
     else if (type === 'label') {
       play('stamp');
       const chime = ticket.kind === 'incident' ? ticket.severity : 'other';
@@ -293,7 +305,13 @@ const Fun = (() => {
   // ---------- wiring ----------
 
   let running = false;
-  let violations = 0;
+  let ticketCount = 0;
+  let wakes = 0;
+
+  // Contract cells flipping one after another: one buzz per cell, in step with the animation.
+  function cascade(count, stepMs) {
+    for (let i = 0; i < Math.min(count, 8); i++) setTimeout(() => play('violation'), i * stepMs);
+  }
 
   // Called by app.js after each render. `first` is the page load: what is already there is shown
   // as it is, without sounds or toasts.
@@ -303,14 +321,15 @@ const Fun = (() => {
     const fresh = [...now].filter((id) => !unlocked.has(id));
     const nowRunning = Object.values(state.runs).some((run) => run.status === 'running');
     const failed = Object.values(state.runs).some((run) => run.status === 'error');
-    const nowViolations = [...view.cells.values()].filter((cell) => cell.kind === 'violation').length;
+    const nowWakes = state.activity.filter((entry) => entry.code === 'wake').length;
 
     if (!first) {
       if (nextScore > score) floatGain(nextScore - score);
       if (nextScore === 0 && score > 0) play('reset');
       if (nowRunning && !running) play('start');
       if (running && !nowRunning && failed) play('error');
-      if (nowViolations > violations) play('violation');
+      if (view.tickets.length > ticketCount) play('incoming');
+      if (nowWakes > wakes) setTimeout(() => play('wake'), 500);
       fresh.forEach((id, i) => setTimeout(() => toast(id), i * 650));
       if (fresh.includes('clear')) celebrateWhenSettled();
     }
@@ -318,7 +337,8 @@ const Fun = (() => {
     score = nextScore;
     unlocked = now;
     running = nowRunning;
-    violations = nowViolations;
+    ticketCount = view.tickets.length;
+    wakes = nowWakes;
     if (first) shownScore = score;
     if (first || badgesChanged) renderBadges(first ? [] : fresh);
     if (first) renderScore();
@@ -345,5 +365,5 @@ const Fun = (() => {
     });
   }
 
-  return { init, update };
+  return { init, update, cascade };
 })();

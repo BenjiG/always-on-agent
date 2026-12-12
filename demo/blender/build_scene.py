@@ -4,7 +4,8 @@ Le décor vit dans sa propre scène (`TriageCenter`) ; toutes les données cré�
 portent le préfixe `TC_`, rien d'autre dans le fichier Blender n'est modifié.
 
 La page web ne connaît que des noms :
-  - `TC_proto_ticket`, `TC_proto_deploy` : géométries clonées par ticket / deploy
+  - `TC_proto_ticket`, `TC_proto_deploy`, `TC_proto_runbook` : géométries clonées par ticket,
+    deploy et runbook
   - `TC_gantry_beam`, `TC_diverter_arm`, `TC_belt_*_surface` : pièces animées
   - `TC_anchor_*` : repères vides qui donnent le tracé (file, scan, voies, deploys)
 Déplacer une pièce ou un repère dans Blender puis réexporter suffit à changer
@@ -21,7 +22,7 @@ import sys
 
 import bmesh
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 SCENE = "TriageCenter"
 P = "TC_"
@@ -32,6 +33,8 @@ SCAN_X = -2.5            # position du portique
 DIVERT = Vector((1.4, 0.0))                      # point d'aiguillage sur l'axe du tapis
 SIDE_ANGLE = math.radians(-35)                   # voie latérale, vers la caméra
 SIDE_DIR = Vector((math.cos(SIDE_ANGLE), math.sin(SIDE_ANGLE)))
+RUNBOOK_Y = 2.3          # étagère des runbooks, derrière la file d'attente
+RUNBOOK_Z = 1.27
 DEPLOY_Y = 4.0           # mur des deploys, en arrière-plan
 DEPLOY_Z = 3.2           # assez haut pour que le portique ne masque aucun bloc
 
@@ -66,6 +69,8 @@ def materials():
         "ticket": material("ticket", (0.17, 0.175, 0.19), rough=0.85),
         "deploy": material("deploy", (0.03, 0.04, 0.07), rough=0.3, metal=0.6,
                            emit=(0.15, 0.3, 0.6), strength=0.3),
+        "runbook": material("runbook", (0.03, 0.06, 0.05), rough=0.35, metal=0.5,
+                            emit=(0.1, 0.55, 0.4), strength=0.25),
     }
 
 
@@ -89,6 +94,17 @@ def box(scene, name, size, loc, mat, rot_z=0.0, bevel=0.0, origin=(0, 0, 0)):
     if bevel:
         bmesh.ops.bevel(bm, geom=bm.edges[:], offset=bevel, segments=3,
                         profile=0.5, affect="EDGES")
+    mesh = bpy.data.meshes.new(P + name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return add_object(scene, name, mesh, mat, loc, rot_z)
+
+
+def roller(scene, name, radius, length, loc, mat, rot_z=0.0):
+    """Rouleau couché en travers du tapis (axe local Y)."""
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=28, radius1=radius, radius2=radius, depth=length)
+    bmesh.ops.rotate(bm, verts=bm.verts, cent=(0, 0, 0), matrix=Matrix.Rotation(math.pi / 2, 3, "X"))
     mesh = bpy.data.meshes.new(P + name)
     bm.to_mesh(mesh)
     bm.free()
@@ -151,6 +167,12 @@ def build():
     plane(scene, "belt_main_surface", (L, 1.44), (0, 0, BELT_TOP + 0.002), m["belt"])
     for i, x in enumerate((-8, -4, 0, 4, 8)):
         box(scene, f"belt_main_leg_{i}", (0.14, 1.5, 0.37), (x, 0, 0.185), m["frame"])
+    # Rouleaux d'extrémité, et rouleaux porteurs visibles sous le tapis
+    for name, x in (("in", -BELT_HALF), ("out", BELT_HALF)):
+        roller(scene, f"belt_main_roller_{name}", 0.12, 1.56, (x, 0, BELT_TOP - 0.115), m["frame"])
+        roller(scene, f"belt_main_roller_{name}_glow", 0.125, 0.04, (x, -0.8, BELT_TOP - 0.115), m["glow"])
+    for i in range(16):
+        roller(scene, f"belt_main_idler_{i}", 0.05, 1.5, (-7.5 + i, 0, BELT_TOP - 0.3), m["frame"])
     # Rails : celui de devant s'interrompt à l'embranchement de la voie latérale
     rails = [("back", -BELT_HALF, BELT_HALF, 0.8),
              ("front_in", -BELT_HALF, 1.1, -0.8), ("front_out", 4.0, BELT_HALF, -0.8)]
@@ -173,6 +195,8 @@ def build():
             side_point(mid, BELT_TOP + 0.06, off), m["frame"], rot_z=SIDE_ANGLE)
         box(scene, f"rail_{name}_glow", (length, 0.025, 0.025),
             side_point(mid, BELT_TOP + 0.13, off), m["amber"], rot_z=SIDE_ANGLE)
+
+    roller(scene, "belt_side_roller", 0.12, 1.56, side_point(6.6, BELT_TOP - 0.125), m["frame"], rot_z=SIDE_ANGLE)
 
     # Aiguillage : bras articulé sur le rail arrière, pivot à son extrémité.
     # Rotation Z = 0 : rangé le long du rail ; SIDE_ANGLE : en travers du tapis.
@@ -202,9 +226,16 @@ def build():
     for i, x in enumerate((-7.5, 0, 7.5)):
         box(scene, f"deploy_rack_leg_{i}", (0.16, 0.3, rack_z), (x, DEPLOY_Y, rack_z / 2), m["frame"])
 
-    # Prototypes clonés par la page (un cube par ticket, un bloc par deploy)
+    # Étagère des runbooks : l'agent vient y lire les procédures
+    box(scene, "runbook_rack", (4.6, 0.34, 0.1), (-5.6, RUNBOOK_Y, RUNBOOK_Z - 0.53), m["frame"], bevel=0.02)
+    box(scene, "runbook_rack_glow", (4.6, 0.03, 0.03), (-5.6, RUNBOOK_Y - 0.17, RUNBOOK_Z - 0.55), m["glow"])
+    for i, x in enumerate((-7.6, -3.6)):
+        box(scene, f"runbook_rack_leg_{i}", (0.12, 0.24, RUNBOOK_Z - 0.58), (x, RUNBOOK_Y, (RUNBOOK_Z - 0.58) / 2), m["frame"])
+
+    # Prototypes clonés par la page (un cube par ticket, un bloc par deploy, une tablette par runbook)
     box(scene, "proto_ticket", (0.7, 0.7, 0.7), (-3.9, 0, BELT_TOP + 0.35), m["ticket"], bevel=0.045)
     box(scene, "proto_deploy", (2.6, 0.36, 1.4), (-6, DEPLOY_Y, DEPLOY_Z), m["deploy"], bevel=0.05)
+    box(scene, "proto_runbook", (1.3, 0.18, 0.9), (-7.0, RUNBOOK_Y, RUNBOOK_Z), m["runbook"], bevel=0.04)
 
     # Repères lus par la page (posés sur la surface du tapis)
     for name, loc in {
@@ -220,6 +251,9 @@ def build():
         "side_b": side_point(6.1),
         "deploy_a": (-6, DEPLOY_Y, DEPLOY_Z),
         "deploy_b": (6, DEPLOY_Y, DEPLOY_Z),
+        "runbook_a": (-7.0, RUNBOOK_Y, RUNBOOK_Z),
+        "runbook_b": (-4.2, RUNBOOK_Y, RUNBOOK_Z),
+        "agent_home": (SCAN_X, -0.9, 3.3),        # où l'agent se tient quand il veille
     }.items():
         anchor(scene, name, loc)
 
@@ -237,6 +271,10 @@ def preview(scene, m):
     for i in range(1, 5):
         add_object(scene, f"preview_deploy_{i}", block.data, None,
                    (block.location.x + 3 * i, DEPLOY_Y, DEPLOY_Z))
+    tablet = bpy.data.objects[P + "proto_runbook"]
+    for i in range(1, 3):
+        add_object(scene, f"preview_runbook_{i}", tablet.data, None,
+                   (tablet.location.x + 1.4 * i, RUNBOOK_Y, RUNBOOK_Z))
 
     cam = add_object(scene, "preview_camera", bpy.data.cameras.new(P + "camera"), None, (0.4, -17.5, 9.6))
     cam.data.lens = 40
@@ -261,18 +299,23 @@ def preview(scene, m):
 def export(path):
     """Exporte le décor en GLB, sans l'habillage `preview_*`."""
     scene = bpy.data.scenes[SCENE]
-    window = bpy.context.window or bpy.context.window_manager.windows[0]
-    window.scene = scene
+    layer = scene.view_layers[0]
+    # Avec une fenêtre (Blender ouvert), on l'amène sur la scène ; en ligne de commande il n'y en a pas.
+    window = bpy.context.window or next(iter(bpy.context.window_manager.windows), None)
+    override = {"scene": scene, "view_layer": layer}
+    if window:
+        window.scene = scene
+        override["window"] = window
     for obj in scene.collection.all_objects:
-        obj.select_set(not obj.name.startswith(P + "preview_"))
-    with bpy.context.temp_override(window=window, scene=scene):
+        obj.select_set(not obj.name.startswith(P + "preview_"), view_layer=layer)
+    with bpy.context.temp_override(**override):
         bpy.ops.export_scene.gltf(
             filepath=path, export_format="GLB", export_apply=True,
             use_selection=True, use_active_scene=True,   # sinon les autres scènes du fichier suivent
             export_yup=True, export_cameras=False, export_lights=False, export_animations=False,
         )
     for obj in scene.collection.all_objects:
-        obj.select_set(False)
+        obj.select_set(False, view_layer=layer)
     return path
 
 
